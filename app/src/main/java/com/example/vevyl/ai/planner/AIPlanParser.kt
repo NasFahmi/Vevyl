@@ -35,7 +35,7 @@ object AIPlanParser {
             val root = lenientJson.parseToJsonElement(jsonSlice) as? JsonObject ?: return null
             val rawIntent = (root["intent"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase().orEmpty()
             val intent = when {
-                rawIntent.contains("CHECK") || rawIntent.contains("CONDITIONAL") -> "EXECUTE_WITH_CHECKS"
+                rawIntent.contains("WATERFALL") || rawIntent.contains("SPLIT") || rawIntent.contains("CHECK") || rawIntent.contains("CONDITIONAL") -> "EXECUTE_WITH_CHECKS"
                 rawIntent.contains("RECORD") || rawIntent.contains("EXECUTE") || rawIntent.contains("TRANSACTION") -> "RECORD_TRANSACTION"
                 rawIntent.contains("ANALYZE") || rawIntent.contains("ADVISE") || rawIntent.contains("CHAT") || rawIntent.contains("QUESTION") -> "ANALYZE_OR_ADVISE"
                 else -> ""
@@ -52,10 +52,15 @@ object AIPlanParser {
                 val rawCondition = (obj["condition"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase() ?: "ALWAYS"
                 val condition = normalizeCondition(rawCondition)
 
+                val parsedTargets = (obj["targets"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
+                    ?: emptyList()
+
                 PlanStep(
                     id = (obj["id"] as? JsonPrimitive)?.intOrNull ?: (index + 1),
                     action = action,
                     target = (obj["target"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() },
+                    targets = parsedTargets,
                     amount = parseAmount(obj["amount"]),
                     transactionType = (obj["transactionType"] ?: obj["type"])
                         ?.let { (it as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase() }
@@ -72,6 +77,7 @@ object AIPlanParser {
 
             val resolvedIntent = intent.ifBlank {
                 when {
+                    parsedSteps.any { it.action == "ALLOCATE_WATERFALL" } -> "EXECUTE_WITH_CHECKS"
                     parsedSteps.any { it.action == "CHECK_BUDGET" || it.action == "CHECK_WALLET" } &&
                         parsedSteps.any { it.action == "EXECUTE_TRANSACTION" || it.action == "PROPOSE_CONFIRMATION" } -> "EXECUTE_WITH_CHECKS"
                     parsedSteps.any { it.action == "EXECUTE_TRANSACTION" || it.action == "PROPOSE_CONFIRMATION" } -> "RECORD_TRANSACTION"
@@ -87,6 +93,124 @@ object AIPlanParser {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Detects cascading / waterfall split allocation requests across 2+ ordered pots, e.g.:
+     * "saya beli hp 2 juta, alokasikan ke jajan sampai full, jika sudah full sisanya ke tagihan
+     * sampai full, jika masih sisa, sisanya alokasikan ke kebutuhan pokok"
+     */
+    fun buildWaterfallFallbackPlan(
+        userInput: String,
+        walletNames: List<String> = emptyList(),
+        budgetNames: List<String> = emptyList(),
+        expenseCategories: List<String> = emptyList()
+    ): AIExecutionPlan? {
+        val lower = userInput.lowercase()
+        val isHypothetical = lower.contains("misal") || lower.contains("rekomendasi") ||
+            lower.contains("kira-kira") || lower.contains("kira kira") || lower.contains("?")
+        if (isHypothetical) return null
+
+        val hasWaterfallCue = lower.contains("sampai full") ||
+            lower.contains("sampe full") ||
+            lower.contains("sampai habis") ||
+            lower.contains("sampe habis") ||
+            lower.contains("sisanya") ||
+            lower.contains("sisa nya") ||
+            lower.contains("masih sisa") ||
+            lower.contains("alokasikan") ||
+            lower.contains("alokasi")
+        if (!hasWaterfallCue) return null
+
+        val amount = extractAmountFromText(lower)
+        if (amount <= 0L) return null
+
+        val orderedTargets = extractOrderedWaterfallTargets(
+            lower = lower,
+            knownNames = (budgetNames + walletNames + expenseCategories).distinct()
+        )
+        if (orderedTargets.size < 2) return null
+
+        val description = extractDescription(userInput)
+        val chainLabel = orderedTargets.joinToString(" → ")
+
+        return AIExecutionPlan(
+            intent = "EXECUTE_WITH_CHECKS",
+            goal = "Alokasi berjenjang ($chainLabel) untuk $description",
+            steps = listOf(
+                PlanStep(
+                    id = 1,
+                    action = "ALLOCATE_WATERFALL",
+                    targets = orderedTargets,
+                    amount = amount,
+                    transactionType = "EXPENSE",
+                    description = description,
+                    condition = "ALWAYS",
+                    note = "Potong berjenjang sesuai urutan prioritas: $chainLabel"
+                )
+            )
+        )
+    }
+
+    private fun extractOrderedWaterfallTargets(
+        lower: String,
+        knownNames: List<String>
+    ): List<String> {
+        val foundWithPos = mutableListOf<Pair<Int, String>>()
+
+        // 1. Match known DB wallets/budgets/categories (longest names first to avoid partial overlap)
+        val sortedKnown = knownNames
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .sortedByDescending { it.length }
+
+        val occupiedRanges = mutableListOf<IntRange>()
+        for (name in sortedKnown) {
+            val idx = lower.indexOf(name.lowercase())
+            if (idx >= 0) {
+                val range = idx until (idx + name.length)
+                if (occupiedRanges.none { it.first <= range.last && range.first <= it.last }) {
+                    foundWithPos.add(idx to name)
+                    occupiedRanges.add(range)
+                }
+            } else {
+                // Also match first significant word of compound DB names like "Tagihan & Kost" -> "tagihan"
+                val firstWord = name.lowercase().split(Regex("""[\s&/,]+""")).firstOrNull { it.length >= 4 }
+                if (firstWord != null) {
+                    val wordIdx = Regex("""\b${Regex.escape(firstWord)}\b""").find(lower)?.range?.first ?: -1
+                    if (wordIdx >= 0) {
+                        val range = wordIdx until (wordIdx + firstWord.length)
+                        if (occupiedRanges.none { it.first <= range.last && range.first <= it.last }) {
+                            foundWithPos.add(wordIdx to name)
+                            occupiedRanges.add(range)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Also capture any target written after "ke " / "pakai " / "dari " not yet in DB names
+        val clauseRegex = Regex("""(?i)\b(?:ke|pakai|pake|dari)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)?)""")
+        val stopTokens = setOf("sampai", "sampe", "full", "habis", "jika", "kalau", "sisanya", "sisa", "masih", "dan", "lalu", "untuk", "buat", "saya", "aku")
+        for (match in clauseRegex.findAll(lower)) {
+            val startPos = match.groups[1]?.range?.first ?: continue
+            val rawTokens = match.groupValues[1]
+                .split(Regex("""\s+"""))
+                .takeWhile { it.lowercase() !in stopTokens }
+            val candidate = rawTokens.joinToString(" ").trim()
+            if (candidate.length < 3) continue
+            val range = startPos until (startPos + candidate.length)
+            if (occupiedRanges.none { it.first <= range.last && range.first <= it.last }) {
+                val formatted = candidate.split(" ").joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                foundWithPos.add(startPos to formatted)
+                occupiedRanges.add(range)
+            }
+        }
+
+        return foundWithPos
+            .sortedBy { it.first }
+            .map { it.second }
+            .distinctBy { it.lowercase() }
     }
 
     /**
@@ -381,6 +505,7 @@ object AIPlanParser {
     }
 
     private fun normalizeAction(raw: String): String = when {
+        raw.contains("WATERFALL") || raw.contains("SPLIT") || raw.contains("CASCADE") || raw.contains("ALOKASI") -> "ALLOCATE_WATERFALL"
         raw.contains("BUDGET") || raw.contains("ANGGARAN") -> "CHECK_BUDGET"
         raw.contains("WALLET") || raw.contains("DOMPET") || raw.contains("SALDO") -> "CHECK_WALLET"
         raw.contains("SUMMARY") || raw.contains("RINGKASAN") -> "CHECK_SUMMARY"

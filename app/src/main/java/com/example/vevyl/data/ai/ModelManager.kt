@@ -444,6 +444,34 @@ class ModelManager(
                 expectedSizeBytes = 546_660_344L
             ),
             AIModelInfo(
+                id = "phi-4-mini-instruct-3.8b-task",
+                name = "Phi-4 Mini Instruct (3.8B • 4K)",
+                family = "Microsoft Phi-4",
+                parameterSize = "3.8B",
+                sizeDisplay = "3.7 GB",
+                downloadUrl = "https://huggingface.co/litert-community/Phi-4-mini-instruct/resolve/main/Phi-4-mini-instruct_multi-prefill-seq_q8_ekv4096.task",
+                localFileName = "Phi-4-mini-instruct_multi-prefill-seq_q8_ekv4096.task",
+                description = "Model 3.8B paling pintar di format MediaPipe .task (konteks 4096 token, lisensi MIT, bebas login). Sangat kuat untuk penalaran & kerangka kompleks. Disarankan RAM 8GB+.",
+                license = "MIT",
+                promptFormat = "phi",
+                maxTokens = 2048,
+                expectedSizeBytes = 3_910_050_199L
+            ),
+            AIModelInfo(
+                id = "qwen2.5-1.5b-instruct-4k-task",
+                name = "Qwen 2.5 1.5B Instruct (4K Context)",
+                family = "Alibaba Qwen",
+                parameterSize = "1.5B",
+                sizeDisplay = "1.5 GB",
+                downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.task",
+                localFileName = "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.task",
+                description = "Versi konteks panjang (4096 token) dari Qwen 2.5 1.5B. Bahasa Indonesia paling luwes & lebih stabil untuk rencana multi-langkah (RAM 6GB+).",
+                license = "Apache 2.0",
+                promptFormat = "chatml",
+                maxTokens = 2048,
+                expectedSizeBytes = 1_598_556_720L
+            ),
+            AIModelInfo(
                 id = "qwen2.5-1.5b-instruct-task",
                 name = "Qwen 2.5 1.5B Instruct",
                 family = "Alibaba Qwen",

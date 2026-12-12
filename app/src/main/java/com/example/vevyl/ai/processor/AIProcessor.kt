@@ -61,8 +61,20 @@ class AIProcessor(
         var plan: AIExecutionPlan? = null
 
         if (needsActionPlanning) {
-            val conditionalFallback = AIPlanParser.buildConditionalFallbackPlan(userInput)
-            val directRecordFallback = if (conditionalFallback == null) {
+            val walletNames = wallets.map { it.walletName }
+            val budgetNames = budgets.map { it.categoryName }
+            val waterfallFallback = AIPlanParser.buildWaterfallFallbackPlan(
+                userInput = userInput,
+                walletNames = walletNames,
+                budgetNames = budgetNames,
+                expenseCategories = expenseCategories
+            )
+            val conditionalFallback = if (waterfallFallback == null) {
+                AIPlanParser.buildConditionalFallbackPlan(userInput)
+            } else {
+                null
+            }
+            val directRecordFallback = if (waterfallFallback == null && conditionalFallback == null) {
                 AIPlanParser.buildDirectRecordFallbackPlan(userInput, expenseCategories, incomeCategories)
             } else {
                 null
@@ -71,8 +83,8 @@ class AIProcessor(
             if (hasLlm) {
                 val plannerPrompt = buildPlannerPrompt(
                     userInput = normalizedInput,
-                    walletNames = wallets.map { it.walletName },
-                    budgetNames = budgets.map { it.categoryName },
+                    walletNames = walletNames,
+                    budgetNames = budgetNames,
                     expenseCategories = expenseCategories,
                     incomeCategories = incomeCategories
                 )
@@ -81,10 +93,19 @@ class AIProcessor(
 
                 // Guard against small-LLM planning slips:
                 // 1) JSON failed/truncated -> use structured fallback plan
-                // 2) LLM wrongly classified a clear declarative/multi-item purchase as ANALYZE_OR_ADVISE,
-                //    or dropped items from a multi-item purchase list -> use complete directRecordFallback
+                // 2) Waterfall split request ("alokasikan ke A sampai full, sisanya ke B...") -> ensure ALLOCATE_WATERFALL has all ordered targets
+                // 3) Clear declarative/multi-item purchase wrongly classified as ANALYZE_OR_ADVISE or missing items -> use complete directRecordFallback
                 if (plan == null) {
-                    plan = conditionalFallback ?: directRecordFallback
+                    plan = waterfallFallback ?: conditionalFallback ?: directRecordFallback
+                } else if (waterfallFallback != null) {
+                    val llmWaterfallTargets = plan.steps
+                        .firstOrNull { it.action == "ALLOCATE_WATERFALL" }
+                        ?.targets
+                        .orEmpty()
+                    val expectedTargets = waterfallFallback.steps.firstOrNull()?.targets.orEmpty()
+                    if (llmWaterfallTargets.size < expectedTargets.size) {
+                        plan = waterfallFallback
+                    }
                 } else if (directRecordFallback != null) {
                     val llmExecCount = plan.steps.count { it.action == "EXECUTE_TRANSACTION" }
                     val expectedItemCount = directRecordFallback.steps.count { it.action == "EXECUTE_TRANSACTION" }
@@ -95,7 +116,7 @@ class AIProcessor(
                     }
                 }
             } else {
-                plan = conditionalFallback ?: directRecordFallback
+                plan = waterfallFallback ?: conditionalFallback ?: directRecordFallback
             }
         }
 
@@ -241,33 +262,25 @@ class AIProcessor(
         expenseCategories: List<String>,
         incomeCategories: List<String>
     ): String {
-        val walletsText = walletNames.joinToString(", ").ifBlank { "Cash" }
-        val budgetsText = budgetNames.joinToString(", ").ifBlank { "Belum ada anggaran" }
-        val expCatText = expenseCategories.joinToString(", ").ifBlank { "Makanan & Minuman, Belanja" }
-        val incCatText = incomeCategories.joinToString(", ").ifBlank { "Gaji" }
+        val walletsText = walletNames.take(6).joinToString(",").ifBlank { "Cash" }
+        val budgetsText = budgetNames.take(6).joinToString(",").ifBlank { "-" }
+        val expCatText = expenseCategories.take(8).joinToString(",").ifBlank { "Kebutuhan Pokok,Jajan" }
 
         return """
-            Anda adalah AI Planner Vevyl. Buat KERANGKA PENYELESAIAN MASALAH dalam format JSON SAJA (tanpa teks lain).
+            AI Planner Vevyl. Balas JSON SAJA tanpa teks lain.
             Dompet: $walletsText
             Anggaran: $budgetsText
-            Kategori Pengeluaran: $expCatText
-            Kategori Pemasukan: $incCatText
-
-            intent: "RECORD_TRANSACTION" | "EXECUTE_WITH_CHECKS" | "ANALYZE_OR_ADVISE"
-            action: "CHECK_BUDGET" | "CHECK_WALLET" | "EXECUTE_TRANSACTION" | "PROPOSE_CONFIRMATION" | "RESPOND_ANALYSIS"
-            condition: "ALWAYS" | "IF_PREVIOUS_OK" | "IF_PREVIOUS_INSUFFICIENT" | "IF_ALL_INSUFFICIENT"
-
-            Aturan DINAMIS (buat langkah SEPERLUNYA SAJA sesuai permintaan user):
-            1. Catat 1 transaksi langsung (misal "catat beli seblak Rp20.000" atau "saya beli kopi Rp20.000"): CUKUP 2 LANGKAH (CHECK_BUDGET -> EXECUTE_TRANSACTION).
-            2. Catat beberapa item sekaligus (misal "saya beli kebutuhan kost yaitu beras Rp75.000, sabun Rp20.000, galon Rp25.000, sama beli kopi Rp10.000"): buat 1 langkah EXECUTE_TRANSACTION (condition "ALWAYS") untuk TIAP item sesuai kategorinya.
-            3. Transaksi bersyarat dengan cadangan (misal "beli kopi Rp20.000, cek jajan dulu, jika habis pakai dana darurat"): CHECK_BUDGET -> EXECUTE_TRANSACTION -> CHECK_WALLET cadangan -> PROPOSE_CONFIRMATION.
-            4. Tanya/simulasi/rekomendasi ("misalkan...", "bagusnya pakai mana?"): CUKUP 1 LANGKAH (intent "ANALYZE_OR_ADVISE", action "RESPOND_ANALYSIS").
-
-            Contoh 1 (catat langsung, 2 langkah):
-            {"intent":"RECORD_TRANSACTION","goal":"Catat beli seblak Rp20.000","steps":[{"id":1,"action":"CHECK_BUDGET","target":"Jajan","amount":20000,"condition":"ALWAYS"},{"id":2,"action":"EXECUTE_TRANSACTION","transactionType":"EXPENSE","amount":20000,"category":"Jajan","description":"Beli seblak","condition":"IF_PREVIOUS_OK"}]}
-
-            Contoh 2 (bersyarat dengan cadangan, 4 langkah):
-            {"intent":"EXECUTE_WITH_CHECKS","goal":"Cek Jajan Rp20.000 lalu cadangan Dana Darurat jika habis","steps":[{"id":1,"action":"CHECK_BUDGET","target":"Jajan","amount":20000,"condition":"ALWAYS"},{"id":2,"action":"EXECUTE_TRANSACTION","transactionType":"EXPENSE","amount":20000,"category":"Jajan","description":"Beli kopi","condition":"IF_PREVIOUS_OK"},{"id":3,"action":"CHECK_WALLET","target":"Dana Darurat","amount":20000,"condition":"IF_PREVIOUS_INSUFFICIENT"},{"id":4,"action":"PROPOSE_CONFIRMATION","transactionType":"EXPENSE","amount":20000,"category":"Jajan","wallet":"Dana Darurat","description":"Beli kopi","condition":"IF_PREVIOUS_OK"}]}
+            Kategori: $expCatText
+            intent: "RECORD_TRANSACTION"|"EXECUTE_WITH_CHECKS"|"ANALYZE_OR_ADVISE"
+            action: "CHECK_BUDGET"|"CHECK_WALLET"|"EXECUTE_TRANSACTION"|"ALLOCATE_WATERFALL"|"PROPOSE_CONFIRMATION"|"RESPOND_ANALYSIS"
+            condition: "ALWAYS"|"IF_PREVIOUS_OK"|"IF_PREVIOUS_INSUFFICIENT"
+            Aturan:
+            - Catat 1 item: 2 langkah (CHECK_BUDGET->EXECUTE_TRANSACTION).
+            - Catat banyak item: 1 EXECUTE_TRANSACTION(ALWAYS) per item.
+            - Alokasi sampai full ke beberapa pos: 1 langkah ALLOCATE_WATERFALL dgn "targets":[...].
+            - Cek+cadangan: CHECK_BUDGET->EXECUTE_TRANSACTION->CHECK_WALLET->PROPOSE_CONFIRMATION.
+            - Tanya/rekomendasi: 1 langkah intent ANALYZE_OR_ADVISE action RESPOND_ANALYSIS.
+            Contoh: {"intent":"RECORD_TRANSACTION","goal":"Catat seblak","steps":[{"id":1,"action":"CHECK_BUDGET","target":"Jajan","amount":20000,"condition":"ALWAYS"},{"id":2,"action":"EXECUTE_TRANSACTION","transactionType":"EXPENSE","amount":20000,"category":"Jajan","description":"Seblak","condition":"IF_PREVIOUS_OK"}]}
 
             Pertanyaan Pengguna: $userInput
         """.trimIndent()

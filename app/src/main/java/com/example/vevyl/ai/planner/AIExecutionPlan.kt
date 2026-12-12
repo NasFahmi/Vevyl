@@ -14,8 +14,9 @@ data class AIExecutionPlan(
 @Serializable
 data class PlanStep(
     val id: Int = 1,
-    val action: String, // "CHECK_BUDGET", "CHECK_WALLET", "CHECK_SUMMARY", "EXECUTE_TRANSACTION", "PROPOSE_CONFIRMATION", "RESPOND_ANALYSIS"
+    val action: String, // "CHECK_BUDGET", "CHECK_WALLET", "CHECK_SUMMARY", "EXECUTE_TRANSACTION", "ALLOCATE_WATERFALL", "PROPOSE_CONFIRMATION", "RESPOND_ANALYSIS"
     val target: String? = null,
+    val targets: List<String> = emptyList(),
     val amount: Long = 0L,
     val transactionType: String? = null, // "EXPENSE" or "INCOME"
     val category: String? = null,

@@ -89,11 +89,6 @@ class LocalLLMEngineImpl(
         if (activeModel != null && modelFile != null && activeModel.isDownloaded && modelFile.exists() && modelFile.length() > 0L) {
             val path = modelFile.absolutePath
             val (systemInstruction, userQuery) = splitPromptSections(prompt)
-            val formattedPrompt = PromptFormatter.formatPrompt(
-                systemInstruction = systemInstruction,
-                userQuery = userQuery,
-                promptFormat = activeModel.promptFormat
-            )
 
             return@withContext inferenceMutex.withLock {
                 if (loadedModelPath != path || llmInferenceInstance == null) {
@@ -105,7 +100,14 @@ class LocalLLMEngineImpl(
                 val nativeInstance = llmInferenceInstance
                 if (nativeInstance != null) {
                     try {
-                        val raw = nativeInstance.generateResponse(formattedPrompt)
+                        val safePrompt = fitPromptWithinTokenLimit(
+                            nativeInstance = nativeInstance,
+                            systemInstruction = systemInstruction,
+                            userQuery = userQuery,
+                            promptFormat = activeModel.promptFormat,
+                            maxTokens = activeModel.maxTokens
+                        )
+                        val raw = nativeInstance.generateResponse(safePrompt)
                         val cleaned = PromptFormatter.cleanResponse(raw)
                         if (cleaned.isNotBlank()) {
                             cleaned
@@ -122,6 +124,44 @@ class LocalLLMEngineImpl(
             }
         } else {
             return@withContext runStructuredFallback(prompt)
+        }
+    }
+
+    private fun fitPromptWithinTokenLimit(
+        nativeInstance: LlmInference,
+        systemInstruction: String,
+        userQuery: String,
+        promptFormat: String,
+        maxTokens: Int
+    ): String {
+        val maxInputTokens = (maxTokens - RESERVED_OUTPUT_TOKENS).coerceAtLeast(128)
+        var currentSys = systemInstruction
+        var currentUser = userQuery
+        var formatted = PromptFormatter.formatPrompt(currentSys, currentUser, promptFormat)
+
+        var tokenCount = safeSizeInTokens(nativeInstance, formatted)
+        var attempts = 0
+        while (tokenCount > maxInputTokens && attempts < 8) {
+            Log.w(TAG, "Prompt too long ($tokenCount tokens > limit $maxInputTokens), trimming to prevent native SIGABRT")
+            val ratio = (maxInputTokens.toDouble() / tokenCount.toDouble()).coerceIn(0.45, 0.85)
+            if (currentSys.length > 180) {
+                currentSys = currentSys.take((currentSys.length * ratio).toInt().coerceAtLeast(100))
+            } else {
+                currentUser = currentUser.take((currentUser.length * ratio).toInt().coerceAtLeast(60))
+            }
+            formatted = PromptFormatter.formatPrompt(currentSys, currentUser, promptFormat)
+            tokenCount = safeSizeInTokens(nativeInstance, formatted)
+            attempts++
+        }
+        return formatted
+    }
+
+    private fun safeSizeInTokens(nativeInstance: LlmInference, text: String): Int {
+        return try {
+            nativeInstance.sizeInTokens(text)
+        } catch (t: Throwable) {
+            // Conservative fallback (~1.8 chars/token for Indonesian/JSON) if tokenizer query fails
+            (text.length / 1.8).toInt() + 32
         }
     }
 
@@ -217,5 +257,6 @@ class LocalLLMEngineImpl(
     companion object {
         private const val TAG = "LocalLLMEngineImpl"
         private const val DEFAULT_MAX_TOKENS = 1024
+        private const val RESERVED_OUTPUT_TOKENS = 256
     }
 }

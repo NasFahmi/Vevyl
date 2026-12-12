@@ -229,6 +229,139 @@ class AIProcessorReasoningTest {
     }
 
     @Test
+    fun waterfallSplitPrompt_allocatesJajanThenTagihanThenKebutuhanPokokExactly() = runBlocking {
+        val savedTransactions = mutableListOf<Transaction>()
+        val categories = listOf(
+            Category(id = 1L, name = "Jajan", type = CategoryType.EXPENSE, icon = "local_cafe", color = "#FF9800"),
+            Category(id = 2L, name = "Tagihan", type = CategoryType.EXPENSE, icon = "receipt", color = "#9C27B0"),
+            Category(id = 3L, name = "Kebutuhan Pokok", type = CategoryType.EXPENSE, icon = "restaurant", color = "#F44336")
+        )
+        val registry = createFakeRegistry(
+            wallets = listOf(
+                Wallet(id = 1L, name = "Cash", type = "CASH", initialBalance = 3_370_000L, currentBalance = 3_370_000L)
+            ),
+            budgets = listOf(
+                Budget(id = 1L, categoryId = 1L, categoryName = "Jajan", year = 2026, month = 12, amountLimit = 450_000L, spentAmount = 10_000L),
+                Budget(id = 2L, categoryId = 2L, categoryName = "Tagihan", year = 2026, month = 12, amountLimit = 500_000L, spentAmount = 0L),
+                Budget(id = 3L, categoryId = 3L, categoryName = "Kebutuhan Pokok", year = 2026, month = 12, amountLimit = 1_750_000L, spentAmount = 20_000L)
+            ),
+            categories = categories,
+            savedTransactions = savedTransactions
+        )
+
+        var callCount = 0
+        val fakeLlm = object : LocalLLMEngine {
+            override suspend fun loadModel(modelPath: String) = true
+            override suspend fun generate(prompt: String): String {
+                callCount++
+                return if (callCount == 1) {
+                    """{"intent":"EXECUTE_WITH_CHECKS","goal":"Alokasi berjenjang HP Rp2.000.000","steps":[{"id":1,"action":"ALLOCATE_WATERFALL","targets":["Jajan","Tagihan","Kebutuhan Pokok"],"amount":2000000,"transactionType":"EXPENSE","description":"Beli hp","condition":"ALWAYS"}]}"""
+                } else {
+                    "Sip! Beli HP Rp2.000.000 udah dialokasikan berjenjang ke Jajan (Rp440.000), Tagihan (Rp500.000), dan Kebutuhan Pokok (Rp1.060.000)!"
+                }
+            }
+            override suspend fun unloadModel() {}
+            override fun isLoaded() = true
+            override fun isModelAvailable() = true
+        }
+
+        val processor = AIProcessor(registry, fakeLlm)
+        val response = processor.processQuery(
+            "saya beli hp 2 juta, alokasikan ke jajan sampai full, jika sudah full sisanya ke tagihan sampai full, jika masih sisa, sisanya alokasikan ke kebutuhan pokok"
+        )
+
+        assertEquals(3, savedTransactions.size)
+        assertEquals(2_000_000L, savedTransactions.sumOf { it.amount })
+        assertEquals(440_000L, savedTransactions.find { it.categoryName == "Jajan" }?.amount)
+        assertEquals(500_000L, savedTransactions.find { it.categoryName == "Tagihan" }?.amount)
+        assertEquals(1_060_000L, savedTransactions.find { it.categoryName == "Kebutuhan Pokok" }?.amount)
+        assertNull(response.transactionProposal)
+        assertTrue(response.executedSteps.any { it.status == StepStatus.EXECUTED_DB })
+    }
+
+    @Test
+    fun waterfallSplitPrompt_whenTagihanEmptyOrMissing_spillsRemainderToKebutuhanPokok() = runBlocking {
+        val savedTransactions = mutableListOf<Transaction>()
+        val categories = listOf(
+            Category(id = 1L, name = "Jajan", type = CategoryType.EXPENSE, icon = "local_cafe", color = "#FF9800"),
+            Category(id = 2L, name = "Tagihan", type = CategoryType.EXPENSE, icon = "receipt", color = "#9C27B0"),
+            Category(id = 3L, name = "Kebutuhan Pokok", type = CategoryType.EXPENSE, icon = "restaurant", color = "#F44336")
+        )
+        val registry = createFakeRegistry(
+            wallets = listOf(
+                Wallet(id = 1L, name = "Cash", type = "CASH", initialBalance = 3_370_000L, currentBalance = 3_370_000L)
+            ),
+            budgets = listOf(
+                Budget(id = 1L, categoryId = 1L, categoryName = "Jajan", year = 2026, month = 12, amountLimit = 450_000L, spentAmount = 10_000L),
+                Budget(id = 3L, categoryId = 3L, categoryName = "Kebutuhan Pokok", year = 2026, month = 12, amountLimit = 1_750_000L, spentAmount = 20_000L)
+            ),
+            categories = categories,
+            savedTransactions = savedTransactions
+        )
+
+        val noModelLlm = object : LocalLLMEngine {
+            override suspend fun loadModel(modelPath: String) = false
+            override suspend fun generate(prompt: String) = ""
+            override suspend fun unloadModel() {}
+            override fun isLoaded() = false
+            override fun isModelAvailable() = false
+        }
+
+        val processor = AIProcessor(registry, noModelLlm)
+        val response = processor.processQuery(
+            "saya beli hp 2 juta, alokasikan ke jajan sampai full, jika sudah full sisanya ke tagihan sampai full, jika masih sisa, sisanya alokasikan ke kebutuhan pokok"
+        )
+
+        assertEquals(2, savedTransactions.size)
+        assertEquals(2_000_000L, savedTransactions.sumOf { it.amount })
+        assertEquals(440_000L, savedTransactions.find { it.categoryName == "Jajan" }?.amount)
+        assertEquals(1_560_000L, savedTransactions.find { it.categoryName == "Kebutuhan Pokok" }?.amount)
+        assertTrue(response.executedSteps.any { it.title.contains("Tagihan") && it.status == StepStatus.INSUFFICIENT })
+        assertTrue(response.executedSteps.any { it.status == StepStatus.EXECUTED_DB })
+    }
+
+    @Test
+    fun waterfallSplitPrompt_whenTotalShortfall_doesNotPartialWriteAndAsksConfirmation() = runBlocking {
+        val savedTransactions = mutableListOf<Transaction>()
+        val categories = listOf(
+            Category(id = 1L, name = "Jajan", type = CategoryType.EXPENSE, icon = "local_cafe", color = "#FF9800"),
+            Category(id = 2L, name = "Tagihan", type = CategoryType.EXPENSE, icon = "receipt", color = "#9C27B0"),
+            Category(id = 3L, name = "Kebutuhan Pokok", type = CategoryType.EXPENSE, icon = "restaurant", color = "#F44336")
+        )
+        val registry = createFakeRegistry(
+            wallets = listOf(
+                Wallet(id = 1L, name = "Cash", type = "CASH", initialBalance = 1_000_000L, currentBalance = 1_000_000L),
+                Wallet(id = 2L, name = "Dana Darurat", type = "SAVINGS", initialBalance = 2_000_000L, currentBalance = 2_000_000L)
+            ),
+            budgets = listOf(
+                Budget(id = 1L, categoryId = 1L, categoryName = "Jajan", year = 2026, month = 12, amountLimit = 300_000L, spentAmount = 0L),
+                Budget(id = 2L, categoryId = 2L, categoryName = "Tagihan", year = 2026, month = 12, amountLimit = 400_000L, spentAmount = 0L),
+                Budget(id = 3L, categoryId = 3L, categoryName = "Kebutuhan Pokok", year = 2026, month = 12, amountLimit = 300_000L, spentAmount = 0L)
+            ),
+            categories = categories,
+            savedTransactions = savedTransactions
+        )
+
+        val noModelLlm = object : LocalLLMEngine {
+            override suspend fun loadModel(modelPath: String) = false
+            override suspend fun generate(prompt: String) = ""
+            override suspend fun unloadModel() {}
+            override fun isLoaded() = false
+            override fun isModelAvailable() = false
+        }
+
+        val processor = AIProcessor(registry, noModelLlm)
+        val response = processor.processQuery(
+            "saya beli hp 2 juta, alokasikan ke jajan sampai full, jika sudah full sisanya ke tagihan sampai full, jika masih sisa, sisanya alokasikan ke kebutuhan pokok"
+        )
+
+        assertTrue("Must not partially mutate DB when total waterfall capacity is short", savedTransactions.isEmpty())
+        assertNotNull(response.transactionProposal)
+        assertTrue(response.alternativeOptions.any { it.walletName == "Dana Darurat" })
+        assertTrue(response.executedSteps.any { it.status == StepStatus.NEEDS_CONFIRMATION })
+    }
+
+    @Test
     fun coffeePrompt_whenJajanExhaustedAndEmergencyFundAvailable_asksConfirmationWithOptions() = runBlocking {
         val savedTransactions = mutableListOf<Transaction>()
         val registry = createFakeRegistry(

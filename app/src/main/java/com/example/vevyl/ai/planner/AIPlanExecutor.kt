@@ -253,6 +253,238 @@ class AIPlanExecutor(
                         )
                     )
                 }
+
+                "ALLOCATE_WATERFALL" -> {
+                    val amount = if (step.amount > 0L) step.amount else lastRequestedAmount
+                    val type = resolveType(step.transactionType)
+                    val desc = step.description ?: originalUserInput
+                    val targets = step.targets.ifEmpty { listOfNotNull(step.target, step.category, step.wallet) }
+
+                    if (amount <= 0L || targets.isEmpty()) {
+                        traces.add(
+                            ExecutedStepTrace(
+                                stepNumber = stepNum,
+                                title = "Alokasi Berjenjang",
+                                detail = "Nominal atau daftar pos alokasi tidak lengkap.",
+                                status = StepStatus.INSUFFICIENT
+                            )
+                        )
+                        continue
+                    }
+
+                    val walletsSnapshot = toolRegistry.getWalletBalances()
+                    val simulatedWallets = walletsSnapshot
+                        .associate { it.walletName.lowercase() to it.currentBalance }
+                        .toMutableMap()
+                    val canonicalWalletName = walletsSnapshot.associate { it.walletName.lowercase() to it.walletName }
+
+                    var remainingNeeded = amount
+                    val slices = mutableListOf<WaterfallSlice>()
+
+                    for (targetName in targets) {
+                        if (remainingNeeded <= 0L) break
+
+                        val check = toolRegistry.checkResourceAvailability(targetName, remainingNeeded)
+                        checksPerformed++
+                        checkedNames.add(targetName)
+
+                        if (!check.found) {
+                            traces.add(
+                                ExecutedStepTrace(
+                                    stepNumber = traces.size + 1,
+                                    title = "Cek $targetName",
+                                    detail = "Pos '$targetName' belum ada anggarannya/belum terdaftar — lanjut ke pos berikutnya (sisa kebutuhan: ${CurrencyFormatter.formatRupiah(remainingNeeded)}).",
+                                    status = StepStatus.INSUFFICIENT
+                                )
+                            )
+                            continue
+                        }
+
+                        if (check.sourceType == "BUDGET") {
+                            val catName = check.matchedCategoryName ?: targetName
+                            checkedNames.add(catName)
+                            val budgetRemaining = ((check.limitAmount ?: 0L) - (check.spentAmount ?: 0L)).coerceAtLeast(0L)
+                            val preferredWalletKey = check.matchedWalletName?.lowercase()
+                                ?: simulatedWallets.maxByOrNull { it.value }?.key
+                            val walletKey = if (preferredWalletKey != null && (simulatedWallets[preferredWalletKey] ?: 0L) > 0L) {
+                                preferredWalletKey
+                            } else {
+                                simulatedWallets.maxByOrNull { it.value }?.key
+                            }
+                            val walletRemaining = walletKey?.let { simulatedWallets[it] } ?: 0L
+                            val walletDisplay = walletKey?.let { canonicalWalletName[it] } ?: check.matchedWalletName
+
+                            val take = minOf(remainingNeeded, budgetRemaining, walletRemaining)
+                            if (take > 0L && walletKey != null) {
+                                simulatedWallets[walletKey] = (walletRemaining - take).coerceAtLeast(0L)
+                                remainingNeeded -= take
+                                anyCheckSucceeded = true
+                                slices.add(
+                                    WaterfallSlice(
+                                        categoryName = catName,
+                                        walletName = walletDisplay,
+                                        allocatedAmount = take
+                                    )
+                                )
+                                val fullnessText = if (take >= budgetRemaining) {
+                                    "Ambil ${CurrencyFormatter.formatRupiah(take)} sampai full (dari sisa ${CurrencyFormatter.formatRupiah(budgetRemaining)})."
+                                } else {
+                                    "Ambil ${CurrencyFormatter.formatRupiah(take)} dari sisa ${CurrencyFormatter.formatRupiah(budgetRemaining)} (tersisa ${CurrencyFormatter.formatRupiah(budgetRemaining - take)})."
+                                }
+                                val remainText = if (remainingNeeded > 0L) {
+                                    " Sisa kebutuhan: ${CurrencyFormatter.formatRupiah(remainingNeeded)}."
+                                } else {
+                                    " Seluruh ${CurrencyFormatter.formatRupiah(amount)} terpenuhi!"
+                                }
+                                traces.add(
+                                    ExecutedStepTrace(
+                                        stepNumber = traces.size + 1,
+                                        title = "Alokasi $catName (${CurrencyFormatter.formatRupiah(take)})",
+                                        detail = fullnessText + remainText,
+                                        status = StepStatus.SUCCESS
+                                    )
+                                )
+                            } else {
+                                val reason = if (budgetRemaining <= 0L) {
+                                    "Anggaran $catName sudah habis (sisa Rp0)"
+                                } else {
+                                    "Saldo dompet untuk $catName tidak tersisa (Rp0)"
+                                }
+                                traces.add(
+                                    ExecutedStepTrace(
+                                        stepNumber = traces.size + 1,
+                                        title = "Cek $catName",
+                                        detail = "$reason — lanjut ke pos berikutnya (sisa kebutuhan: ${CurrencyFormatter.formatRupiah(remainingNeeded)}).",
+                                        status = StepStatus.INSUFFICIENT
+                                    )
+                                )
+                            }
+                        } else {
+                            // WALLET source (e.g. Dana Darurat, Tabungan & Investasi, Cash)
+                            val walletDisplay = check.matchedWalletName ?: targetName
+                            val walletKey = walletDisplay.lowercase()
+                            checkedNames.add(walletDisplay)
+                            val walletRemaining = simulatedWallets[walletKey] ?: check.availableAmount
+                            val take = minOf(remainingNeeded, walletRemaining)
+
+                            if (take > 0L) {
+                                simulatedWallets[walletKey] = (walletRemaining - take).coerceAtLeast(0L)
+                                remainingNeeded -= take
+                                anyCheckSucceeded = true
+                                slices.add(
+                                    WaterfallSlice(
+                                        categoryName = check.matchedCategoryName ?: lastRequestedCategory,
+                                        walletName = walletDisplay,
+                                        allocatedAmount = take
+                                    )
+                                )
+                                val fullnessText = if (take >= walletRemaining) {
+                                    "Ambil ${CurrencyFormatter.formatRupiah(take)} dari Dompet $walletDisplay sampai habis."
+                                } else {
+                                    "Ambil ${CurrencyFormatter.formatRupiah(take)} dari Dompet $walletDisplay (sisa ${CurrencyFormatter.formatRupiah(walletRemaining - take)})."
+                                }
+                                val remainText = if (remainingNeeded > 0L) {
+                                    " Sisa kebutuhan: ${CurrencyFormatter.formatRupiah(remainingNeeded)}."
+                                } else {
+                                    " Seluruh ${CurrencyFormatter.formatRupiah(amount)} terpenuhi!"
+                                }
+                                traces.add(
+                                    ExecutedStepTrace(
+                                        stepNumber = traces.size + 1,
+                                        title = "Alokasi Dompet $walletDisplay (${CurrencyFormatter.formatRupiah(take)})",
+                                        detail = fullnessText + remainText,
+                                        status = StepStatus.SUCCESS
+                                    )
+                                )
+                            } else {
+                                traces.add(
+                                    ExecutedStepTrace(
+                                        stepNumber = traces.size + 1,
+                                        title = "Cek Dompet $walletDisplay",
+                                        detail = "Saldo Dompet $walletDisplay sudah habis (Rp0) — lanjut ke pos berikutnya (sisa kebutuhan: ${CurrencyFormatter.formatRupiah(remainingNeeded)}).",
+                                        status = StepStatus.INSUFFICIENT
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (remainingNeeded == 0L && slices.isNotEmpty()) {
+                        // All funds fully covered across the waterfall chain -> commit every slice to Room DB
+                        var allSaved = true
+                        var saveError: String? = null
+                        for (slice in slices) {
+                            val sliceDesc = if (slices.size > 1) {
+                                "$desc (${slice.categoryName ?: slice.walletName ?: "Alokasi"})"
+                            } else {
+                                desc
+                            }
+                            val res = toolRegistry.executeTransactionDirect(
+                                type = type,
+                                amount = slice.allocatedAmount,
+                                categoryName = slice.categoryName,
+                                walletName = slice.walletName,
+                                description = sliceDesc
+                            )
+                            res.onSuccess { savedTx ->
+                                executedTransactions.add(savedTx)
+                            }.onFailure { err ->
+                                allSaved = false
+                                saveError = err.localizedMessage
+                            }
+                        }
+
+                        if (allSaved && executedTransactions.isNotEmpty()) {
+                            executedInCurrentCheckGroup = true
+                            val breakdown = slices.joinToString(" + ") {
+                                "${it.categoryName ?: it.walletName}: ${CurrencyFormatter.formatRupiah(it.allocatedAmount)}"
+                            }
+                            traces.add(
+                                ExecutedStepTrace(
+                                    stepNumber = traces.size + 1,
+                                    title = "Eksekusi Simpan ${slices.size} Pecahan ke DB",
+                                    detail = "Berhasil mencatat total ${CurrencyFormatter.formatRupiah(amount)} ($breakdown).",
+                                    status = StepStatus.EXECUTED_DB
+                                )
+                            )
+                        } else {
+                            alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
+                            proposal = buildProposal(type, amount, targets.firstOrNull(), null, desc)
+                            traces.add(
+                                ExecutedStepTrace(
+                                    stepNumber = traces.size + 1,
+                                    title = "Butuh Konfirmasi Pengguna",
+                                    detail = "Gagal menyimpan sebagian alokasi (${saveError ?: "error DB"}).",
+                                    status = StepStatus.NEEDS_CONFIRMATION
+                                )
+                            )
+                        }
+                    } else {
+                        // Combined capacity across all specified targets still short -> do NOT partial-write DB
+                        val coveredTotal = amount - remainingNeeded
+                        alternatives = toolRegistry.findAlternativeOptions(remainingNeeded, checkedNames)
+                        proposal = buildProposal(
+                            type = type,
+                            amount = amount,
+                            categoryName = slices.firstOrNull()?.categoryName ?: targets.firstOrNull(),
+                            walletName = alternatives.firstOrNull()?.walletName,
+                            description = desc
+                        )
+                        val altHint = if (alternatives.isNotEmpty()) {
+                            " Opsi sumber dana lain yang cukup menutup kekurangan: ${alternatives.joinToString(", ") { it.label }}."
+                        } else {
+                            " Belum ada pos/dompet lain yang mencukupi sisa kekurangan."
+                        }
+                        traces.add(
+                            ExecutedStepTrace(
+                                stepNumber = traces.size + 1,
+                                title = "Butuh Konfirmasi (Kurang ${CurrencyFormatter.formatRupiah(remainingNeeded)})",
+                                detail = "Total kapasitas dari pos yang diminta hanya ${CurrencyFormatter.formatRupiah(coveredTotal)} dari ${CurrencyFormatter.formatRupiah(amount)} (kurang ${CurrencyFormatter.formatRupiah(remainingNeeded)}).$altHint",
+                                status = StepStatus.NEEDS_CONFIRMATION
+                            )
+                        )
+                    }
+                }
             }
         }
 
@@ -333,6 +565,12 @@ class AIPlanExecutor(
             CategoryType.EXPENSE
         }
     }
+
+    private data class WaterfallSlice(
+        val categoryName: String?,
+        val walletName: String?,
+        val allocatedAmount: Long
+    )
 
     private fun buildDeterministicSummary(
         goal: String,
