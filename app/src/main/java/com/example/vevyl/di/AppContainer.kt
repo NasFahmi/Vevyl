@@ -2,6 +2,7 @@ package com.example.vevyl.di
 
 import android.content.Context
 import com.example.vevyl.ai.engine.LocalLLMEngine
+import com.example.vevyl.data.ai.ChatHistoryStorage
 import com.example.vevyl.data.ai.LocalLLMEngineImpl
 import com.example.vevyl.data.ai.ModelManager
 import com.example.vevyl.data.local.VevylDatabase
@@ -25,6 +26,7 @@ interface AppContainer {
     val budgetRepository: BudgetRepository
     val modelManager: ModelManager
     val localLLMEngine: LocalLLMEngine
+    val chatHistoryStorage: ChatHistoryStorage
 }
 
 class DefaultAppContainer(
@@ -41,6 +43,10 @@ class DefaultAppContainer(
 
     override val localLLMEngine: LocalLLMEngine by lazy {
         LocalLLMEngineImpl(context, modelManager)
+    }
+
+    override val chatHistoryStorage: ChatHistoryStorage by lazy {
+        ChatHistoryStorage(context)
     }
 
     override val walletRepository: WalletRepository by lazy {

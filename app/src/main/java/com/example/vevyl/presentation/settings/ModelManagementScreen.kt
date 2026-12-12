@@ -18,8 +18,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
@@ -50,7 +52,10 @@ import com.example.vevyl.presentation.common.vevylViewModel
 fun ModelManagementScreen(
     onBack: () -> Unit = {},
     viewModel: ModelManagementViewModel = vevylViewModel { container ->
-        ModelManagementViewModel(modelManager = container.modelManager)
+        ModelManagementViewModel(
+            modelManager = container.modelManager,
+            localLLMEngine = container.localLLMEngine
+        )
     }
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -106,10 +111,56 @@ fun ModelManagementScreen(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "Semua model di bawah berupa Small Language Model (1B-2B, 4-bit quantized) yang siap dijalankan 100% offline langsung pada perangkat Anda.",
+                            text = "Semua model di bawah adalah model open-source format MediaPipe .task (bebas login & tanpa token) yang dapat diunduh langsung dan dijalankan 100% offline di perangkat Anda.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+            }
+
+            state.userMessage?.let { message ->
+                item {
+                    val containerColor = if (state.isErrorMessage) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    }
+                    val contentColor = if (state.isErrorMessage) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    }
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = containerColor),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (state.isErrorMessage) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = contentColor
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = contentColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { viewModel.clearMessage() }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Tutup",
+                                    tint = contentColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -134,7 +185,7 @@ fun ModelManagementScreen(
                         } else {
                             Icon(imageVector = Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Fetch Edge Gallery", style = MaterialTheme.typography.labelMedium)
+                            Text("Sinkron Katalog", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -190,9 +241,14 @@ fun ModelItemCard(
                         }
                     }
                     Text(
-                        text = "${model.family} • ${model.parameterSize} • ${model.sizeDisplay}",
+                        text = "${model.family} • ${model.parameterSize} • ${model.sizeDisplay} • ${model.license}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Format: MediaPipe .task • Unduh Bebas (Tanpa Login)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }

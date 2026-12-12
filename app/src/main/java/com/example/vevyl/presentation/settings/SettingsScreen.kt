@@ -173,7 +173,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Arsitektur pluggable engine siap mendukung Gemma, Qwen, Llama, DeepSeek via AI Edge Gallery.",
+                        text = "Mendukung model open-source format MediaPipe .task (Qwen 2.5, DeepSeek-R1, SmolLM, TinyLlama) yang dapat diunduh bebas tanpa login.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                     )

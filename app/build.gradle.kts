@@ -7,10 +7,7 @@ plugins {
 
 android {
     namespace = "com.example.vevyl"
-    compileSdk {
-        version = release(37)
-    }
-
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.example.vevyl"
         minSdk = 24
@@ -60,7 +57,7 @@ dependencies {
     // Serialization
     implementation(libs.kotlinx.serialization.json)
 
-    // MediaPipe LLM Inference API (Google AI Edge / Native On-Device LLM Execution)
+    // MediaPipe LLM Inference API (Google AI Edge / Native On-Device LLsayM Execution)
     implementation(libs.com.google.mediapipe.tasks.genai)
 
     testImplementation(libs.junit)

@@ -3,14 +3,20 @@ package com.example.vevyl.presentation.ai
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.vevyl.ai.engine.LocalLLMEngine
+import com.example.vevyl.ai.planner.AlternativeOption
+import com.example.vevyl.ai.planner.ExecutedStepTrace
 import com.example.vevyl.ai.processor.AIProcessor
 import com.example.vevyl.ai.tools.FinancialToolRegistry
 import com.example.vevyl.ai.tools.ParsedTransactionProposal
+import com.example.vevyl.data.ai.ChatHistoryStorage
+import com.example.vevyl.data.ai.ModelManager
 import com.example.vevyl.domain.model.Transaction
 import com.example.vevyl.domain.repository.BudgetRepository
 import com.example.vevyl.domain.repository.CategoryRepository
 import com.example.vevyl.domain.repository.TransactionRepository
 import com.example.vevyl.domain.repository.WalletRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,7 +29,14 @@ data class ChatMessage(
     val sender: MessageSender,
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
-    val proposal: ParsedTransactionProposal? = null
+    val proposal: ParsedTransactionProposal? = null,
+    val planGoal: String? = null,
+    val executedSteps: List<ExecutedStepTrace> = emptyList(),
+    val executedTransaction: Transaction? = null,
+    val executedTransactions: List<Transaction> = emptyList(),
+    val alternativeOptions: List<AlternativeOption> = emptyList(),
+    val isProposalConfirmed: Boolean = false,
+    val isAutoTxUndone: Boolean = false
 )
 
 enum class MessageSender {
@@ -34,7 +47,9 @@ enum class MessageSender {
 data class AIAssistantUiState(
     val messages: List<ChatMessage> = emptyList(),
     val isProcessing: Boolean = false,
-    val isModelLoaded: Boolean = true
+    val isModelLoaded: Boolean = false,
+    val activeModelName: String? = null,
+    val hasHistoryToClear: Boolean = false
 )
 
 class AIAssistantViewModel(
@@ -42,7 +57,9 @@ class AIAssistantViewModel(
     private val walletRepository: WalletRepository,
     private val categoryRepository: CategoryRepository,
     private val budgetRepository: BudgetRepository,
-    private val localLLMEngine: LocalLLMEngine
+    private val localLLMEngine: LocalLLMEngine,
+    private val modelManager: ModelManager? = null,
+    private val chatHistoryStorage: ChatHistoryStorage? = null
 ) : ViewModel() {
 
     private val toolRegistry = FinancialToolRegistry(
@@ -57,43 +74,130 @@ class AIAssistantViewModel(
         llmEngine = localLLMEngine
     )
 
+    private var currentPromptJob: Job? = null
+    private var activeRequestId: Long = 0L
+
     private val _uiState = MutableStateFlow(
         AIAssistantUiState(
-            messages = listOf(
-                ChatMessage(
-                    sender = MessageSender.ASSISTANT,
-                    text = "Halo! Saya Vevyl AI Financial Assistant (Privat & On-Device). Ada yang bisa saya bantu dengan catatan keuangan Anda hari ini?"
-                )
-            )
+            messages = listOf(createWelcomeMessage()),
+            hasHistoryToClear = false
         )
     )
     val uiState: StateFlow<AIAssistantUiState> = _uiState.asStateFlow()
 
-    fun sendMessage(prompt: String) {
-        if (prompt.isBlank()) return
-
-        val userMsg = ChatMessage(sender = MessageSender.USER, text = prompt)
-        _uiState.value = _uiState.value.copy(
-            messages = _uiState.value.messages + userMsg,
-            isProcessing = true
-        )
-
+    init {
         viewModelScope.launch {
-            val response = aiProcessor.processQuery(prompt)
-            val aiMsg = ChatMessage(
-                sender = MessageSender.ASSISTANT,
-                text = response.replyText,
-                proposal = response.transactionProposal
-            )
+            val savedMessages = chatHistoryStorage?.loadMessages().orEmpty()
+            if (savedMessages.isNotEmpty()) {
+                updateMessages(savedMessages, persist = false)
+            }
+        }
 
-            _uiState.value = _uiState.value.copy(
-                messages = _uiState.value.messages + aiMsg,
-                isProcessing = false
-            )
+        modelManager?.let { manager ->
+            viewModelScope.launch {
+                manager.modelsState.collect { models ->
+                    val active = models.find { it.isActive }
+                    _uiState.value = _uiState.value.copy(
+                        isModelLoaded = active?.isDownloaded == true,
+                        activeModelName = active?.name
+                    )
+                }
+            }
         }
     }
 
-    fun confirmProposal(proposal: ParsedTransactionProposal) {
+    fun sendMessage(prompt: String) {
+        if (prompt.isBlank() || _uiState.value.isProcessing) return
+
+        val userMsg = ChatMessage(sender = MessageSender.USER, text = prompt.trim())
+        val updatedAfterUser = _uiState.value.messages + userMsg
+        _uiState.value = _uiState.value.copy(
+            messages = updatedAfterUser,
+            isProcessing = true,
+            hasHistoryToClear = computeHasHistory(updatedAfterUser)
+        )
+        persistHistoryAsync(updatedAfterUser)
+
+        val requestId = ++activeRequestId
+        currentPromptJob = viewModelScope.launch {
+            try {
+                val response = aiProcessor.processQuery(prompt.trim())
+                // Ignore stale result if prompt was cancelled or history cleared while native JNI ran
+                if (requestId != activeRequestId) return@launch
+
+                val aiMsg = ChatMessage(
+                    sender = MessageSender.ASSISTANT,
+                    text = response.replyText,
+                    proposal = response.transactionProposal,
+                    planGoal = response.planGoal,
+                    executedSteps = response.executedSteps,
+                    executedTransaction = response.executedTransaction,
+                    executedTransactions = response.executedTransactions,
+                    alternativeOptions = response.alternativeOptions
+                )
+
+                val updated = _uiState.value.messages + aiMsg
+                _uiState.value = _uiState.value.copy(
+                    messages = updated,
+                    isProcessing = false,
+                    hasHistoryToClear = computeHasHistory(updated)
+                )
+                persistHistoryAsync(updated)
+            } catch (_: CancellationException) {
+                // Cancellation handled cleanly in cancelCurrentPrompt() / clearChatHistory()
+            } catch (e: Throwable) {
+                if (requestId != activeRequestId) return@launch
+                val errMsg = ChatMessage(
+                    sender = MessageSender.ASSISTANT,
+                    text = "Waduh, ada kendala waktu memproses pesanmu (${e.localizedMessage ?: "error tidak dikenal"}). Coba kirim ulang ya!"
+                )
+                val updated = _uiState.value.messages + errMsg
+                _uiState.value = _uiState.value.copy(
+                    messages = updated,
+                    isProcessing = false,
+                    hasHistoryToClear = computeHasHistory(updated)
+                )
+                persistHistoryAsync(updated)
+            }
+        }
+    }
+
+    fun cancelCurrentPrompt() {
+        if (!_uiState.value.isProcessing) return
+        activeRequestId++
+        currentPromptJob?.cancel()
+        currentPromptJob = null
+
+        val cancelMsg = ChatMessage(
+            sender = MessageSender.ASSISTANT,
+            text = "Oke, proses prompt barusan udah aku batalkan ya."
+        )
+        val updated = _uiState.value.messages + cancelMsg
+        _uiState.value = _uiState.value.copy(
+            messages = updated,
+            isProcessing = false,
+            hasHistoryToClear = computeHasHistory(updated)
+        )
+        persistHistoryAsync(updated)
+    }
+
+    fun clearChatHistory() {
+        activeRequestId++
+        currentPromptJob?.cancel()
+        currentPromptJob = null
+
+        val fresh = listOf(createWelcomeMessage())
+        _uiState.value = _uiState.value.copy(
+            messages = fresh,
+            isProcessing = false,
+            hasHistoryToClear = false
+        )
+        viewModelScope.launch {
+            chatHistoryStorage?.clearMessages()
+        }
+    }
+
+    fun confirmProposal(messageId: String, proposal: ParsedTransactionProposal) {
         viewModelScope.launch {
             val wallets = walletRepository.getActiveWallets().first()
             val categories = categoryRepository.getCategoriesByType(proposal.type).first()
@@ -116,14 +220,70 @@ class AIAssistantViewModel(
 
             val result = transactionRepository.addTransaction(transaction)
             val replyText = if (result.isSuccess) {
-                "Transaksi berhasil disimpan ke database!"
+                "Sip, beres! Transaksinya udah tersimpan rapi (Dompet: ${proposal.walletName ?: "Cash"}, Kategori: ${proposal.categoryName ?: "Umum"}) 👍"
             } else {
-                "Gagal menyimpan transaksi: ${result.exceptionOrNull()?.message}"
+                "Waduh, gagal nyimpen transaksi nih: ${result.exceptionOrNull()?.message}"
             }
 
-            _uiState.value = _uiState.value.copy(
-                messages = _uiState.value.messages + ChatMessage(sender = MessageSender.ASSISTANT, text = replyText)
-            )
+            val updated = _uiState.value.messages.map { msg ->
+                if (msg.id == messageId && result.isSuccess) msg.copy(isProposalConfirmed = true) else msg
+            } + ChatMessage(sender = MessageSender.ASSISTANT, text = replyText)
+
+            updateMessages(updated, persist = true)
         }
     }
+
+    fun undoAutoExecutedTransactions(messageId: String, transactions: List<Transaction>) {
+        if (transactions.isEmpty()) return
+        viewModelScope.launch {
+            var allOk = true
+            var lastError: String? = null
+            for (tx in transactions) {
+                val res = toolRegistry.undoTransaction(tx)
+                if (res.isFailure) {
+                    allOk = false
+                    lastError = res.exceptionOrNull()?.message
+                }
+            }
+            val replyText = if (allOk) {
+                if (transactions.size > 1) {
+                    "Oke aman, semua ${transactions.size} transaksi otomatisnya udah aku batalin dan saldo dompet balik lagi kayak semula 👌"
+                } else {
+                    "Oke aman, transaksi otomatisnya udah aku batalin dan saldo dompet balik lagi kayak semula 👌"
+                }
+            } else {
+                "Hmm, gagal ngebatalin transaksi nih: $lastError"
+            }
+            val updated = _uiState.value.messages.map { msg ->
+                if (msg.id == messageId && allOk) msg.copy(isAutoTxUndone = true) else msg
+            } + ChatMessage(sender = MessageSender.ASSISTANT, text = replyText)
+
+            updateMessages(updated, persist = true)
+        }
+    }
+
+    private fun updateMessages(messages: List<ChatMessage>, persist: Boolean) {
+        _uiState.value = _uiState.value.copy(
+            messages = messages,
+            hasHistoryToClear = computeHasHistory(messages)
+        )
+        if (persist) {
+            persistHistoryAsync(messages)
+        }
+    }
+
+    private fun persistHistoryAsync(messages: List<ChatMessage>) {
+        viewModelScope.launch {
+            chatHistoryStorage?.saveMessages(messages)
+        }
+    }
+
+    private fun computeHasHistory(messages: List<ChatMessage>): Boolean {
+        return messages.size > 1 || messages.any { it.sender == MessageSender.USER }
+    }
+
+    private fun createWelcomeMessage(): ChatMessage = ChatMessage(
+        sender = MessageSender.ASSISTANT,
+        text = "Hai! Aku Vevyl, teman finansial offline kamu ✨ Santai aja, mau tanya rekomendasi jajan, cek sisa budget, atau sekalian aku bantu cek & catat transaksi kalau dananya aman?"
+    )
 }

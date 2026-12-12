@@ -65,7 +65,8 @@ fun DashboardScreen(
             transactionRepository = container.transactionRepository,
             categoryRepository = container.categoryRepository,
             budgetRepository = container.budgetRepository,
-            modelManager = container.modelManager
+            modelManager = container.modelManager,
+            localLLMEngine = container.localLLMEngine
         )
     }
 ) {
@@ -119,7 +120,7 @@ fun DashboardScreen(
                             Icon(imageVector = Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Atur Saldo Awal & Rekomendasi Alokasi",
+                                text = "Personal Budgeting AI (Saldo Awal Rp0)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -127,7 +128,7 @@ fun DashboardScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Inputkan total saldo atau pendapatan awal Anda untuk membagi anggaran secara otomatis.",
+                            text = "Input pemasukan awalmu dan pilih pos pembagian (Kebutuhan Pokok, Tabungan, Dana Darurat, Jajan, dll), lalu biar Vevyl AI kasih rekomendasi terbaik!",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
                         )
@@ -136,7 +137,7 @@ fun DashboardScreen(
                             onClick = { showInitialDialog = true },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Atur Saldo & Pembagian Anggaran")
+                            Text("Mulai Personal Budgeting AI")
                         }
                     }
                 }
@@ -376,9 +377,17 @@ fun DashboardScreen(
         InitialAllocationDialog(
             isAiModelLoaded = state.isAiModelLoaded,
             activeModelName = state.activeModelName,
-            onDismiss = { showInitialDialog = false },
-            onApplyAllocation = { initialBalance, needs, wants, savings ->
-                viewModel.applyInitialAllocation(initialBalance, needs, wants, savings)
+            isGeneratingRecommendation = state.isGeneratingBudgetPlan,
+            recommendation = state.budgetRecommendation,
+            onRequestRecommendation = { income, buckets ->
+                viewModel.generateBudgetRecommendation(income, buckets)
+            },
+            onDismiss = {
+                viewModel.clearBudgetRecommendation()
+                showInitialDialog = false
+            },
+            onApplyAllocation = { totalIncome, items ->
+                viewModel.applyPersonalBudgetSplit(totalIncome, items)
                 showInitialDialog = false
             }
         )

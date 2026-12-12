@@ -1,0 +1,374 @@
+package com.example.vevyl.ai.planner
+
+import com.example.vevyl.ai.tools.FinancialToolRegistry
+import com.example.vevyl.ai.tools.ParsedTransactionProposal
+import com.example.vevyl.ai.tools.ResourceCheckResult
+import com.example.vevyl.domain.model.CategoryType
+import com.example.vevyl.domain.model.Transaction
+import com.example.vevyl.presentation.common.CurrencyFormatter
+
+/**
+ * Deterministically executes the Local LLM's structured AIExecutionPlan against the
+ * real Room database via FinancialToolRegistry.
+ *
+ * - Runs balance/budget checks with exact math
+ * - Supports both single conditional workflows and multi-item batch recording
+ * - Directly commits DB transactions when safety checks pass
+ * - Falls back to confirmation + alternative options when funds are insufficient or missing
+ */
+class AIPlanExecutor(
+    private val toolRegistry: FinancialToolRegistry
+) {
+
+    suspend fun execute(plan: AIExecutionPlan, originalUserInput: String): PlanExecutionResult {
+        val traces = mutableListOf<ExecutedStepTrace>()
+        var lastCheck: ResourceCheckResult? = null
+        var lastSufficientCheck: ResourceCheckResult? = null
+        var checksPerformed = 0
+        var anyCheckSucceeded = false
+        val checkedNames = mutableSetOf<String>()
+
+        val executedTransactions = mutableListOf<Transaction>()
+        var executedInCurrentCheckGroup = false
+        var proposal: ParsedTransactionProposal? = null
+        var alternatives: List<AlternativeOption> = emptyList()
+        var lastRequestedAmount = plan.steps.firstOrNull { it.amount > 0L }?.amount ?: 0L
+        var lastRequestedCategory: String? = null
+
+        for (step in plan.steps) {
+            if (proposal != null) {
+                break
+            }
+
+            if (step.amount > 0L) {
+                lastRequestedAmount = step.amount
+            }
+            if (!step.category.isNullOrBlank()) {
+                lastRequestedCategory = step.category
+            }
+
+            val condition = step.condition.uppercase()
+            // For conditional fallback branches, stop once the current check group already executed
+            if (executedInCurrentCheckGroup && condition != "ALWAYS") {
+                continue
+            }
+
+            val shouldRun = when (condition) {
+                "ALWAYS" -> true
+                "IF_PREVIOUS_OK" -> lastCheck?.isSufficient == true
+                "IF_PREVIOUS_INSUFFICIENT" -> lastCheck?.isSufficient == false
+                "IF_ALL_INSUFFICIENT" -> checksPerformed > 0 && !anyCheckSucceeded
+                else -> true
+            }
+
+            if (!shouldRun) {
+                continue
+            }
+
+            val stepNum = traces.size + 1
+
+            when (step.action.uppercase()) {
+                "CHECK_BUDGET", "CHECK_WALLET" -> {
+                    if (condition == "ALWAYS") {
+                        executedInCurrentCheckGroup = false
+                    }
+                    val amount = if (step.amount > 0L) step.amount else lastRequestedAmount
+                    val target = step.target ?: step.category ?: step.wallet
+                    val result = toolRegistry.checkResourceAvailability(target, amount)
+                    checksPerformed++
+                    lastCheck = result
+                    if (!target.isNullOrBlank()) checkedNames.add(target)
+                    if (result.sourceType == "WALLET") {
+                        result.matchedWalletName?.let { checkedNames.add(it) }
+                    }
+                    result.matchedCategoryName?.let {
+                        checkedNames.add(it)
+                        if (lastRequestedCategory == null) lastRequestedCategory = it
+                    }
+
+                    if (result.isSufficient) {
+                        anyCheckSucceeded = true
+                        lastSufficientCheck = result
+                    }
+
+                    traces.add(
+                        ExecutedStepTrace(
+                            stepNumber = stepNum,
+                            title = "Cek ${target ?: "sumber dana"} (${CurrencyFormatter.formatRupiah(amount)})",
+                            detail = result.detailMessage,
+                            status = if (result.isSufficient) StepStatus.SUCCESS else StepStatus.INSUFFICIENT
+                        )
+                    )
+                }
+
+                "CHECK_SUMMARY" -> {
+                    val summary = toolRegistry.getFinancialSummaryForCurrentMonth()
+                    val wallets = toolRegistry.getWalletBalances()
+                    val walletSummary = wallets.joinToString(", ") {
+                        "${it.walletName}: ${CurrencyFormatter.formatRupiah(it.currentBalance)}"
+                    }.ifBlank { "Belum ada dompet" }
+
+                    traces.add(
+                        ExecutedStepTrace(
+                            stepNumber = stepNum,
+                            title = "Cek Ringkasan Keuangan (${summary.period})",
+                            detail = "Pemasukan ${CurrencyFormatter.formatRupiah(summary.totalIncome)}, " +
+                                "Pengeluaran ${CurrencyFormatter.formatRupiah(summary.totalExpense)}, " +
+                                "Saldo: $walletSummary.",
+                            status = StepStatus.SUCCESS
+                        )
+                    )
+                }
+
+                "EXECUTE_TRANSACTION" -> {
+                    val amount = if (step.amount > 0L) step.amount else lastRequestedAmount
+                    val type = resolveType(step.transactionType)
+                    val targetWallet = step.wallet ?: lastSufficientCheck?.matchedWalletName
+                    val targetCategory = step.category ?: lastSufficientCheck?.matchedCategoryName ?: lastRequestedCategory
+                    val desc = step.description ?: originalUserInput
+
+                    if (amount <= 0L) {
+                        traces.add(
+                            ExecutedStepTrace(
+                                stepNumber = stepNum,
+                                title = "Eksekusi Transaksi",
+                                detail = "Nominal transaksi tidak valid.",
+                                status = StepStatus.INSUFFICIENT
+                            )
+                        )
+                        continue
+                    }
+
+                    // Safety guard for EXPENSE: check budget/wallet availability before DB commit
+                    val safetyCheck = if (type == CategoryType.EXPENSE) {
+                        val checkTarget = targetWallet ?: targetCategory
+                        val check = toolRegistry.checkResourceAvailability(checkTarget, amount)
+                        // If a budget/category wasn't explicitly set up, still allow if a wallet has enough cash
+                        if (!check.found) {
+                            val wallets = toolRegistry.getWalletBalances()
+                            val bestWallet = wallets.maxByOrNull { it.currentBalance }
+                            if (bestWallet != null && bestWallet.currentBalance >= amount) {
+                                check.copy(
+                                    found = true,
+                                    sourceType = "WALLET",
+                                    matchedWalletName = bestWallet.walletName,
+                                    availableAmount = bestWallet.currentBalance,
+                                    isSufficient = true
+                                )
+                            } else {
+                                check
+                            }
+                        } else {
+                            check
+                        }
+                    } else {
+                        null
+                    }
+
+                    val isSafeToCommit = type == CategoryType.INCOME || safetyCheck?.isSufficient == true
+                    val commitWallet = targetWallet ?: safetyCheck?.matchedWalletName
+
+                    if (isSafeToCommit) {
+                        val execResult = toolRegistry.executeTransactionDirect(
+                            type = type,
+                            amount = amount,
+                            categoryName = targetCategory,
+                            walletName = commitWallet,
+                            description = desc
+                        )
+                        execResult.onSuccess { savedTx ->
+                            executedTransactions.add(savedTx)
+                            executedInCurrentCheckGroup = true
+                            traces.add(
+                                ExecutedStepTrace(
+                                    stepNumber = stepNum,
+                                    title = "Simpan ${savedTx.description ?: "Transaksi"} (${CurrencyFormatter.formatRupiah(savedTx.amount)})",
+                                    detail = "Berhasil dicatat sebagai ${if (type == CategoryType.INCOME) "pemasukan" else "pengeluaran"} " +
+                                        "(Kategori: ${savedTx.categoryName ?: "-"}, Dompet: ${savedTx.walletName ?: "-"}).",
+                                    status = StepStatus.EXECUTED_DB
+                                )
+                            )
+                        }.onFailure { err ->
+                            alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
+                            proposal = buildProposal(type, amount, targetCategory, commitWallet, desc)
+                            traces.add(
+                                ExecutedStepTrace(
+                                    stepNumber = stepNum,
+                                    title = "Butuh Konfirmasi Pengguna",
+                                    detail = "Eksekusi otomatis tertahan (${err.localizedMessage ?: "error DB"}). Silakan konfirmasi manual.",
+                                    status = StepStatus.NEEDS_CONFIRMATION
+                                )
+                            )
+                        }
+                    } else {
+                        alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
+                        proposal = buildProposal(type, amount, targetCategory, commitWallet, desc)
+                        traces.add(
+                            ExecutedStepTrace(
+                                stepNumber = stepNum,
+                                title = "Butuh Konfirmasi ($desc)",
+                                detail = safetyCheck?.detailMessage
+                                    ?: "Dana tidak mencukupi untuk eksekusi otomatis ${CurrencyFormatter.formatRupiah(amount)}.",
+                                status = StepStatus.NEEDS_CONFIRMATION
+                            )
+                        )
+                    }
+                }
+
+                "PROPOSE_CONFIRMATION" -> {
+                    val amount = if (step.amount > 0L) step.amount else lastRequestedAmount
+                    val type = resolveType(step.transactionType)
+                    val targetWallet = step.wallet ?: lastSufficientCheck?.matchedWalletName
+                    val targetCategory = step.category ?: lastSufficientCheck?.matchedCategoryName ?: lastRequestedCategory
+                    val desc = step.description ?: originalUserInput
+
+                    if (amount > 0L) {
+                        val exclude = if (lastCheck?.isSufficient == false) checkedNames else emptySet()
+                        alternatives = toolRegistry.findAlternativeOptions(amount, exclude)
+                        proposal = buildProposal(type, amount, targetCategory, targetWallet, desc)
+
+                        val altHint = if (alternatives.isNotEmpty()) {
+                            " Opsi tersedia: ${alternatives.joinToString(", ") { it.label }}."
+                        } else {
+                            " Tidak ada dompet/anggaran lain yang mencukupi saat ini."
+                        }
+                        traces.add(
+                            ExecutedStepTrace(
+                                stepNumber = stepNum,
+                                title = "Konfirmasi & Opsi Alternatif",
+                                detail = (step.note ?: "Meminta konfirmasi pengguna sebelum menyimpan transaksi.") + altHint,
+                                status = StepStatus.NEEDS_CONFIRMATION
+                            )
+                        )
+                    }
+                }
+
+                "RESPOND_ANALYSIS" -> {
+                    traces.add(
+                        ExecutedStepTrace(
+                            stepNumber = stepNum,
+                            title = "Analisis & Rekomendasi",
+                            detail = step.note ?: "Menyusun analisis berdasarkan data keuangan aktual tanpa mengubah database.",
+                            status = StepStatus.SUCCESS
+                        )
+                    )
+                }
+            }
+        }
+
+        // Safety net: if all checks failed in a transaction/check plan and no confirmation step fired, generate one
+        if ((plan.intent == "EXECUTE_WITH_CHECKS" || plan.intent == "RECORD_TRANSACTION") &&
+            executedTransactions.isEmpty() &&
+            proposal == null &&
+            checksPerformed > 0 &&
+            !anyCheckSucceeded &&
+            lastRequestedAmount > 0L
+        ) {
+            alternatives = toolRegistry.findAlternativeOptions(lastRequestedAmount, checkedNames)
+            proposal = buildProposal(
+                type = CategoryType.EXPENSE,
+                amount = lastRequestedAmount,
+                categoryName = lastRequestedCategory,
+                walletName = alternatives.firstOrNull()?.walletName,
+                description = originalUserInput
+            )
+            traces.add(
+                ExecutedStepTrace(
+                    stepNumber = traces.size + 1,
+                    title = "Konfirmasi & Opsi Alternatif",
+                    detail = if (alternatives.isNotEmpty()) {
+                        "Semua pos yang diperiksa tidak mencukupi. Opsi lain yang tersedia: " +
+                            alternatives.joinToString(", ") { it.label }
+                    } else {
+                        "Semua pos yang diperiksa tidak mencukupi dan belum ada sumber dana lain yang cukup."
+                    },
+                    status = StepStatus.NEEDS_CONFIRMATION
+                )
+            )
+        }
+
+        val deterministicSummary = buildDeterministicSummary(
+            goal = plan.goal,
+            traces = traces,
+            executedTransactions = executedTransactions,
+            proposal = proposal,
+            alternatives = alternatives
+        )
+
+        return PlanExecutionResult(
+            intent = plan.intent,
+            goal = plan.goal,
+            traces = traces,
+            executedTransaction = executedTransactions.firstOrNull(),
+            executedTransactions = executedTransactions,
+            transactionProposal = proposal,
+            alternativeOptions = alternatives,
+            deterministicSummary = deterministicSummary
+        )
+    }
+
+    private suspend fun buildProposal(
+        type: CategoryType,
+        amount: Long,
+        categoryName: String?,
+        walletName: String?,
+        description: String?
+    ): ParsedTransactionProposal {
+        val resolvedCat = toolRegistry.resolveCategoryName(type, categoryName)
+        val resolvedWallet = toolRegistry.resolveWalletName(walletName)
+        return ParsedTransactionProposal(
+            type = type,
+            amount = amount,
+            categoryName = resolvedCat,
+            walletName = resolvedWallet,
+            description = description
+        )
+    }
+
+    private fun resolveType(raw: String?): CategoryType {
+        val upper = raw?.uppercase().orEmpty()
+        return if (upper.contains("INCOME") || upper.contains("MASUK")) {
+            CategoryType.INCOME
+        } else {
+            CategoryType.EXPENSE
+        }
+    }
+
+    private fun buildDeterministicSummary(
+        goal: String,
+        traces: List<ExecutedStepTrace>,
+        executedTransactions: List<Transaction>,
+        proposal: ParsedTransactionProposal?,
+        alternatives: List<AlternativeOption>
+    ): String = buildString {
+        if (executedTransactions.size > 1) {
+            val total = executedTransactions.sumOf { it.amount }
+            append("Beres banget! ${executedTransactions.size} transaksi dengan total ${CurrencyFormatter.formatRupiah(total)} udah langsung aku catat ke database ya.")
+            if (proposal != null) {
+                append(" Ada 1 item lagi (${proposal.description ?: "transaksi"} ${CurrencyFormatter.formatRupiah(proposal.amount)}) yang butuh konfirmasi di bawah.")
+            }
+        } else if (executedTransactions.size == 1) {
+            val tx = executedTransactions.first()
+            append("Aman banget! ")
+            append(if (tx.type == CategoryType.INCOME) "Pemasukan" else "Pengeluaran")
+            append(" ${CurrencyFormatter.formatRupiah(tx.amount)} ")
+            append("(${tx.categoryName ?: "Umum"} • ${tx.walletName ?: "Cash"}) ")
+            append("udah langsung aku catat ke database ya. Kalau mau batalin, tinggal klik Urungkan aja.")
+        } else if (proposal != null) {
+            val failedDetails = traces
+                .filter { it.status == StepStatus.INSUFFICIENT }
+                .joinToString(" ") { it.detail }
+            if (failedDetails.isNotBlank()) {
+                append(failedDetails)
+                append("\n\n")
+            }
+            if (alternatives.isNotEmpty()) {
+                append("Gimana nih, mau tetap lanjut pakai ${proposal.walletName ?: "opsi ini"} atau pindah ke sumber dana lain yang masih aman di bawah?")
+            } else {
+                append("Pos dananya lagi mepet nih. Tetap mau aku catat ${CurrencyFormatter.formatRupiah(proposal.amount)} atau skip dulu? Konfirmasi di bawah ya.")
+            }
+        } else if (goal.isNotBlank()) {
+            append(goal)
+        }
+    }.trim()
+}

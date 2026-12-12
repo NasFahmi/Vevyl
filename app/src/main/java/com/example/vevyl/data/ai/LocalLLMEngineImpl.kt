@@ -1,9 +1,13 @@
 package com.example.vevyl.data.ai
 
 import android.content.Context
+import android.util.Log
 import com.example.vevyl.ai.engine.LocalLLMEngine
+import com.example.vevyl.ai.processor.PromptFormatter
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -12,114 +16,206 @@ class LocalLLMEngineImpl(
     private val modelManager: ModelManager
 ) : LocalLLMEngine {
 
+    private val inferenceMutex = Mutex()
     private var llmInferenceInstance: LlmInference? = null
     private var loadedModelPath: String? = null
+    private var lastLoadError: String? = null
 
     override suspend fun loadModel(modelPath: String): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val file = File(modelPath)
-            if (!file.exists() || file.length() == 0L) {
-                return@withContext false
-            }
-
-            if (loadedModelPath == modelPath && llmInferenceInstance != null) {
-                return@withContext true
-            }
-
-            unloadModel()
-
-            val options = LlmInference.LlmInferenceOptions.builder()
-                .setModelPath(modelPath)
-                .setMaxTokens(512)
-                .build()
-
-            llmInferenceInstance = LlmInference.createFromOptions(context, options)
-            loadedModelPath = modelPath
-            true
-        } catch (e: Throwable) {
-            llmInferenceInstance = null
-            loadedModelPath = null
-            false
+        inferenceMutex.withLock {
+            loadModelLocked(modelPath, maxTokens = resolveMaxTokensForPath(modelPath))
         }
     }
 
-    override suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) {
-        val activeModelId = modelManager.getActiveModelId()
-        val activeModel = modelManager.modelsState.value.find { it.id == activeModelId }
-        val modelFile = activeModel?.let { File(context.filesDir, "models/${it.localFileName}") }
+    private fun resolveMaxTokensForPath(modelPath: String): Int {
+        val matched = modelManager.modelsState.value.find {
+            modelManager.getModelFile(it).absolutePath == modelPath
+        }
+        return matched?.maxTokens ?: DEFAULT_MAX_TOKENS
+    }
 
-        if (modelFile != null && modelFile.exists() && modelFile.length() > 0) {
-            val path = modelFile.absolutePath
-            if (loadedModelPath != path || llmInferenceInstance == null) {
-                loadModel(path)
-            }
+    private fun loadModelLocked(modelPath: String, maxTokens: Int): Boolean {
+        val file = File(modelPath)
+        if (!file.exists() || file.length() == 0L) {
+            lastLoadError = "File model tidak ditemukan atau kosong."
+            return false
+        }
 
-            val nativeInstance = llmInferenceInstance
-            if (nativeInstance != null) {
-                return@withContext try {
-                    nativeInstance.generateResponse(prompt)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    runLocalPromptReasoning(prompt, activeModel.name)
+        if (loadedModelPath == modelPath && llmInferenceInstance != null) {
+            return true
+        }
+
+        closeInstanceLocked()
+
+        // LiteRT-community *_multi-prefill-seq_q8_*.task bundles are XNNPACK CPU-optimized.
+        // Try CPU first for broad Android device & emulator stability, then default/GPU fallback.
+        val attempts: List<Pair<String, LlmInference.Backend?>> = listOf(
+            "CPU" to LlmInference.Backend.CPU,
+            "AUTO" to null,
+            "GPU" to LlmInference.Backend.GPU
+        )
+
+        var lastException: Throwable? = null
+        for ((label, backend) in attempts) {
+            try {
+                val builder = LlmInference.LlmInferenceOptions.builder()
+                    .setModelPath(modelPath)
+                    .setMaxTokens(maxTokens)
+                if (backend != null) {
+                    builder.setPreferredBackend(backend)
                 }
-            } else {
-                return@withContext runLocalPromptReasoning(prompt, activeModel.name)
+                val instance = LlmInference.createFromOptions(context, builder.build())
+                llmInferenceInstance = instance
+                loadedModelPath = modelPath
+                lastLoadError = null
+                Log.i(TAG, "Loaded MediaPipe LLM model ($label backend): $modelPath")
+                return true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed loading model with $label backend: ${t.message}", t)
+                lastException = t
+            }
+        }
+
+        lastLoadError = lastException?.localizedMessage ?: "Gagal memuat model native."
+        llmInferenceInstance = null
+        loadedModelPath = null
+        return false
+    }
+
+    override suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) {
+        val activeModel = modelManager.getActiveModel()
+        val modelFile = activeModel?.let { modelManager.getModelFile(it) }
+
+        if (activeModel != null && modelFile != null && activeModel.isDownloaded && modelFile.exists() && modelFile.length() > 0L) {
+            val path = modelFile.absolutePath
+            val (systemInstruction, userQuery) = splitPromptSections(prompt)
+            val formattedPrompt = PromptFormatter.formatPrompt(
+                systemInstruction = systemInstruction,
+                userQuery = userQuery,
+                promptFormat = activeModel.promptFormat
+            )
+
+            return@withContext inferenceMutex.withLock {
+                if (loadedModelPath != path || llmInferenceInstance == null) {
+                    withContext(Dispatchers.IO) {
+                        loadModelLocked(path, activeModel.maxTokens)
+                    }
+                }
+
+                val nativeInstance = llmInferenceInstance
+                if (nativeInstance != null) {
+                    try {
+                        val raw = nativeInstance.generateResponse(formattedPrompt)
+                        val cleaned = PromptFormatter.cleanResponse(raw)
+                        if (cleaned.isNotBlank()) {
+                            cleaned
+                        } else {
+                            runLocalPromptReasoning(prompt, activeModel.name, null)
+                        }
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "Native inference failed for ${activeModel.id}", e)
+                        runLocalPromptReasoning(prompt, activeModel.name, e.localizedMessage)
+                    }
+                } else {
+                    runLocalPromptReasoning(prompt, activeModel.name, lastLoadError)
+                }
             }
         } else {
             return@withContext runStructuredFallback(prompt)
         }
     }
 
-    private fun runLocalPromptReasoning(fullPrompt: String, modelName: String): String {
-        val contextData = fullPrompt.substringAfter("DATA KEUANGAN AKTUAL:", "").substringBefore("PERINTAH:", "").trim()
-        val userQuery = fullPrompt.substringAfter("Pertanyaan Pengguna:", "").trim()
+    private fun splitPromptSections(fullPrompt: String): Pair<String, String> {
+        val marker = listOf("Pertanyaan Pengguna:", "Pesan Pengguna:").firstOrNull { fullPrompt.contains(it) }
+        return if (marker != null) {
+            val systemPart = fullPrompt.substringBefore(marker).trim()
+            val userPart = fullPrompt.substringAfter(marker).trim()
+            systemPart to userPart
+        } else {
+            "Kamu adalah Vevyl, teman finansial AI yang santai, luwes, sopan ala Milenial & Gen Z, pakai sapaan aku/kamu." to fullPrompt.trim()
+        }
+    }
+
+    private fun runLocalPromptReasoning(fullPrompt: String, modelName: String, errorNote: String?): String {
+        val contextData = fullPrompt.substringAfter("DATA KEUANGAN AKTUAL:", "").substringBefore("ATURAN JAWAB:", "").substringBefore("PERINTAH:", "").trim()
+        val userQuery = fullPrompt.substringAfter("Pertanyaan Pengguna:", fullPrompt.substringAfter("Pesan Pengguna:", "")).trim()
+        val diagnosticSuffix = if (!errorNote.isNullOrBlank()) {
+            "\n\n⚠️ *Info Engine:* Model *$modelName* lagi belum bisa jalan di perangkat ini ($errorNote), jadi sementara aku jawab dari data terstruktur dulu ya."
+        } else {
+            ""
+        }
 
         return when {
             userQuery.equals("test", ignoreCase = true) || userQuery.equals("tes", ignoreCase = true) -> {
-                "Halo! Tes berhasil. Saya Vevyl AI Financial Assistant ($modelName) aktif secara 100% offline & privat di perangkat Anda. Ada yang ingin Anda tanyakan seputar keuangan Anda?"
+                "Halo! Aman, masuk kok 👋 Aku Vevyl ($modelName), jalan 100% offline & privat di HP kamu. Mau cek pengeluaran, sisa budget, atau ngobrolin rencana jajan hari ini?$diagnosticSuffix"
             }
-            userQuery.contains("halo", ignoreCase = true) || userQuery.contains("hai", ignoreCase = true) -> {
-                "Halo! Selamat datang di Vevyl AI Assistant ($modelName). Saya siap membantu Anda menganalisis saldo, pengeluaran, maupun anggaran bulanan Anda."
+            userQuery.contains("dimana", ignoreCase = true) || userQuery.contains("di mana", ignoreCase = true) -> {
+                "Hai! Aku Vevyl ($modelName) ✨ Kalau ditanya lagi di mana, aku lagi nongkrong nyaman di dalam memori HP kamu sambil jagain dompet biar nggak boncos 😄 Ada budget atau saldo yang mau kita cek bareng?$diagnosticSuffix"
+            }
+            userQuery.contains("halo", ignoreCase = true) || userQuery.contains("helo", ignoreCase = true) || userQuery.contains("hai", ignoreCase = true) -> {
+                "Hai! Aku Vevyl ($modelName), teman finansial offline kamu ✨ Santai aja, mau cek saldo, pantau budget biar nggak boncos, atau catat transaksi?$diagnosticSuffix"
             }
             contextData.isNotBlank() -> {
-                "Berdasarkan analisis model AI lokal *$modelName* untuk data keuangan Anda:\n\n$contextData"
+                "Ini kondisi keuangan kamu sekarang berdasarkan data terbaru:\n\n$contextData$diagnosticSuffix"
             }
             else -> {
-                "Saya telah menerima pertanyaan Anda: \"$userQuery\". Model AI lokal *$modelName* aktif dan siap menganalisis data keuangan Anda."
+                "Siap, aku udah baca pesan kamu: \"$userQuery\". Ada data keuangan spesifik yang mau kita cek bareng?$diagnosticSuffix"
             }
         }
     }
 
     private fun runStructuredFallback(fullPrompt: String): String {
-        val contextData = fullPrompt.substringAfter("DATA KEUANGAN AKTUAL:", "").substringBefore("PERINTAH:", "").trim()
-        val userQuery = fullPrompt.substringAfter("Pertanyaan Pengguna:", "").trim()
+        val contextData = fullPrompt.substringAfter("DATA KEUANGAN AKTUAL:", "").substringBefore("ATURAN JAWAB:", "").substringBefore("PERINTAH:", "").trim()
+        val userQuery = fullPrompt.substringAfter("Pertanyaan Pengguna:", fullPrompt.substringAfter("Pesan Pengguna:", "")).trim()
 
         return when {
             userQuery.equals("test", ignoreCase = true) || userQuery.equals("tes", ignoreCase = true) -> {
-                "Halo! Tes berhasil. Vevyl AI Assistant saat ini aktif dalam Mode Fakta Terstruktur. Silakan unduh model biner dari AI Model Gallery untuk menikmati eksekusi generatif Native Local LLM."
+                "Halo! Masuk kok 👋 Sekarang aku masih di Mode Fakta Terstruktur. Kalau mau ngobrol lebih luwes sama Local AI, tinggal unduh model gratis (.task) di AI Model Gallery ya!"
             }
-            userQuery.contains("halo", ignoreCase = true) || userQuery.contains("hai", ignoreCase = true) -> {
-                "Halo! Saya Vevyl AI Financial Assistant. Silakan tanyakan seputar saldo, pengeluaran, atau anggaran Anda."
+            userQuery.contains("dimana", ignoreCase = true) || userQuery.contains("di mana", ignoreCase = true) -> {
+                "Hai! Aku Vevyl ✨ Posisiku sekarang lagi rebahan santai di dalam memori HP kamu sambil jagain dompet biar aman terus 😄 Mau cek saldo atau sisa budget hari ini?"
+            }
+            userQuery.contains("halo", ignoreCase = true) || userQuery.contains("helo", ignoreCase = true) || userQuery.contains("hai", ignoreCase = true) -> {
+                "Hai! Aku Vevyl, teman finansial kamu ✨ Mau cek saldo, pengeluaran bulan ini, atau sisa budget kamu?"
             }
             contextData.isNotBlank() -> {
-                "Berikut data keuangan Anda saat ini:\n\n$contextData\n\n💡 *Tips:* Unduh model dari AI Model Gallery untuk mengaktifkan inferensi Native Local LLM secara penuh!"
+                "Ini rangkuman data keuangan kamu saat ini:\n\n$contextData\n\n💡 *Tips:* Unduh model open-source gratis (kayak Qwen 2.5 0.5B) di AI Model Gallery tanpa login biar obrolan & analisis AI-nya makin luwes!"
             }
             else -> {
-                "Saya menerima pertanyaan Anda: \"$userQuery\". Unduh model biner dari AI Model Gallery untuk mengaktifkan inferensi Local LLM!"
+                "Siap, aku terima pesan kamu: \"$userQuery\". Unduh model gratis (.task) di AI Model Gallery yuk biar aku bisa bantu analisis lebih dalam!"
             }
         }
     }
 
-    override suspend fun unloadModel() = withContext(Dispatchers.IO) {
+    private fun closeInstanceLocked() {
         try {
+            llmInferenceInstance?.close()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Error closing LlmInference instance", e)
+        } finally {
             llmInferenceInstance = null
             loadedModelPath = null
-        } catch (e: Exception) {
-            e.printStackTrace()
+        }
+    }
+
+    override suspend fun unloadModel() = withContext(Dispatchers.IO) {
+        inferenceMutex.withLock {
+            closeInstanceLocked()
         }
     }
 
     override fun isLoaded(): Boolean {
         return llmInferenceInstance != null
+    }
+
+    override fun isModelAvailable(): Boolean {
+        val activeModel = modelManager.getActiveModel() ?: return false
+        val modelFile = modelManager.getModelFile(activeModel)
+        return activeModel.isDownloaded && modelFile.exists() && modelFile.length() > 0L
+    }
+
+    companion object {
+        private const val TAG = "LocalLLMEngineImpl"
+        private const val DEFAULT_MAX_TOKENS = 1024
     }
 }

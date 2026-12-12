@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PieChart
@@ -58,18 +59,23 @@ import com.example.vevyl.domain.model.Budget
 import com.example.vevyl.domain.model.Category
 import com.example.vevyl.presentation.common.CurrencyFormatter
 import com.example.vevyl.presentation.common.vevylViewModel
+import com.example.vevyl.presentation.dashboard.InitialAllocationDialog
 
 @Composable
 fun BudgetScreen(
     viewModel: BudgetViewModel = vevylViewModel { container ->
         BudgetViewModel(
             budgetRepository = container.budgetRepository,
-            categoryRepository = container.categoryRepository
+            categoryRepository = container.categoryRepository,
+            walletRepository = container.walletRepository,
+            modelManager = container.modelManager,
+            localLLMEngine = container.localLLMEngine
         )
     }
 ) {
     val state by viewModel.uiState.collectAsState()
     var showSetBudgetDialog by remember { mutableStateOf(false) }
+    var showPersonalBudgetSplitter by remember { mutableStateOf(false) }
 
     Scaffold(
         floatingActionButton = {
@@ -170,6 +176,46 @@ fun BudgetScreen(
             }
 
             item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Pembagi Personal Budgeting AI",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Punya pemasukan baru? Pilih pos pembagian (Kebutuhan Pokok, Tabungan, Dana Darurat, Jajan, dll) lalu biar Vevyl AI rekomendasikan alokasinya.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = { showPersonalBudgetSplitter = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(imageVector = Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Bagi Pemasukan dengan AI")
+                        }
+                    }
+                }
+            }
+
+            item {
                 Text(
                     text = "Anggaran Kategori",
                     style = MaterialTheme.typography.titleMedium,
@@ -215,6 +261,26 @@ fun BudgetScreen(
             onSave = { categoryId, limit ->
                 viewModel.saveBudget(categoryId, limit)
                 showSetBudgetDialog = false
+            }
+        )
+    }
+
+    if (showPersonalBudgetSplitter) {
+        InitialAllocationDialog(
+            isAiModelLoaded = state.isAiModelLoaded,
+            activeModelName = state.activeModelName,
+            isGeneratingRecommendation = state.isGeneratingBudgetPlan,
+            recommendation = state.budgetRecommendation,
+            onRequestRecommendation = { income, buckets ->
+                viewModel.generateBudgetRecommendation(income, buckets)
+            },
+            onDismiss = {
+                viewModel.clearBudgetRecommendation()
+                showPersonalBudgetSplitter = false
+            },
+            onApplyAllocation = { totalIncome, items ->
+                viewModel.applyPersonalBudgetSplit(totalIncome, items)
+                showPersonalBudgetSplitter = false
             }
         )
     }

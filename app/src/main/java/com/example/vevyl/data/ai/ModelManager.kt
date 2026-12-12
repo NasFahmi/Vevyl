@@ -1,16 +1,22 @@
 package com.example.vevyl.data.ai
 
 import android.content.Context
+import android.util.Log
 import com.example.vevyl.domain.model.AIModelInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -24,50 +30,8 @@ class ModelManager(
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
+        encodeDefaults = true
     }
-
-    private val defaultModels = listOf(
-        AIModelInfo(
-            id = "gemma-2b-it-gpu-int4",
-            name = "Gemma 2B Instruct (LiteRT GPU)",
-            family = "Google Gemma",
-            parameterSize = "2.0B",
-            sizeDisplay = "1.3 GB",
-            downloadUrl = "https://storage.googleapis.com/mediapipe-models/llm/gemma-2b-it-gpu-int4.bin",
-            localFileName = "gemma-2b-it-gpu-int4.bin",
-            description = "Biner Google AI Edge LiteRT GPU resmi. 100% Publik tanpa login/token."
-        ),
-        AIModelInfo(
-            id = "gemma-2b-it-cpu-int4",
-            name = "Gemma 2B Instruct (LiteRT CPU)",
-            family = "Google Gemma",
-            parameterSize = "2.0B",
-            sizeDisplay = "1.3 GB",
-            downloadUrl = "https://storage.googleapis.com/mediapipe-models/llm/gemma-2b-it-cpu-int4.bin",
-            localFileName = "gemma-2b-it-cpu-int4.bin",
-            description = "Biner Google AI Edge LiteRT CPU resmi. 100% Publik tanpa login/token."
-        ),
-        AIModelInfo(
-            id = "qwen2.5-1.5b-instruct-q4",
-            name = "Qwen 2.5 1.5B Instruct (Open Mirror)",
-            family = "Alibaba Qwen",
-            parameterSize = "1.5B",
-            sizeDisplay = "980 MB",
-            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            localFileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            description = "Model Qwen 2.5 1.5B Instruct publik dari HuggingFace GGUF Open Mirror."
-        ),
-        AIModelInfo(
-            id = "llama-3.2-1b-instruct-q4",
-            name = "Llama 3.2 1B Instruct (Open Mirror)",
-            family = "Meta Llama",
-            parameterSize = "1.1B",
-            sizeDisplay = "750 MB",
-            downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            localFileName = "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            description = "Model Llama 3.2 1B Instruct publik dari HuggingFace Open Mirror."
-        )
-    )
 
     private var currentCatalog: List<AIModelInfo> = loadCatalogFromStorage()
 
@@ -78,7 +42,29 @@ class ModelManager(
     val isFetchingCatalog: StateFlow<Boolean> = _isFetchingCatalog.asStateFlow()
 
     init {
+        cleanupLegacyFiles()
+        ensureValidActiveModelId()
         refreshModelStatuses()
+    }
+
+    private fun cleanupLegacyFiles() {
+        try {
+            modelsDir.listFiles()?.forEach { file ->
+                val name = file.name.lowercase()
+                if (name.endsWith(".part") || name.endsWith(".gguf") || name.endsWith(".bin")) {
+                    file.delete()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed cleaning legacy model files", e)
+        }
+    }
+
+    private fun ensureValidActiveModelId() {
+        val savedId = prefs.getString(KEY_ACTIVE_MODEL_ID, null)
+        if (savedId == null || currentCatalog.none { it.id == savedId }) {
+            prefs.edit().putString(KEY_ACTIVE_MODEL_ID, DEFAULT_MODEL_ID).apply()
+        }
     }
 
     private fun loadCatalogFromStorage(): List<AIModelInfo> {
@@ -86,19 +72,38 @@ class ModelManager(
             if (catalogFile.exists()) {
                 val content = catalogFile.readText()
                 val parsed = json.decodeFromString<List<AIModelInfo>>(content)
-                if (parsed.any { it.downloadUrl.contains("litert-community") || it.localFileName.endsWith(".gguf") }) {
-                    saveCatalogToStorage(defaultModels)
-                    defaultModels
+                val hasInvalidEntries = parsed.isEmpty() || parsed.any { model ->
+                    !model.localFileName.endsWith(".task", ignoreCase = true) ||
+                        model.downloadUrl.contains("storage.googleapis.com/mediapipe-models/llm") ||
+                        model.downloadUrl.endsWith(".gguf", ignoreCase = true) ||
+                        model.downloadUrl.endsWith(".bin", ignoreCase = true)
+                }
+                if (hasInvalidEntries) {
+                    saveCatalogToStorage(DEFAULT_MODELS)
+                    DEFAULT_MODELS
                 } else {
-                    parsed
+                    mergeWithDefaultCatalog(parsed)
                 }
             } else {
-                saveCatalogToStorage(defaultModels)
-                defaultModels
+                saveCatalogToStorage(DEFAULT_MODELS)
+                DEFAULT_MODELS
             }
         } catch (e: Exception) {
-            defaultModels
+            Log.w(TAG, "Failed reading cached catalog, resetting to defaults", e)
+            saveCatalogToStorage(DEFAULT_MODELS)
+            DEFAULT_MODELS
         }
+    }
+
+    private fun mergeWithDefaultCatalog(existing: List<AIModelInfo>): List<AIModelInfo> {
+        val byId = LinkedHashMap<String, AIModelInfo>()
+        DEFAULT_MODELS.forEach { byId[it.id] = it }
+        existing.forEach { model ->
+            if (!byId.containsKey(model.id) && model.localFileName.endsWith(".task", ignoreCase = true)) {
+                byId[model.id] = model
+            }
+        }
+        return byId.values.toList()
     }
 
     private fun saveCatalogToStorage(models: List<AIModelInfo>) {
@@ -106,7 +111,7 @@ class ModelManager(
             val content = json.encodeToString(models)
             catalogFile.writeText(content)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w(TAG, "Failed saving catalog to storage", e)
         }
     }
 
@@ -116,10 +121,11 @@ class ModelManager(
         while (redirects < maxRedirects) {
             val url = URL(currentUrl)
             val connection = url.openConnection() as HttpURLConnection
-            connection.instanceFollowRedirects = true
-            connection.connectTimeout = 20000
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 25000
             connection.readTimeout = 60000
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Vevyl App)")
+            connection.setRequestProperty("User-Agent", "VevylAndroid/1.0 (MediaPipe LiteRT)")
+            connection.setRequestProperty("Accept", "*/*")
 
             val status = connection.responseCode
             if (status == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -127,64 +133,95 @@ class ModelManager(
                 status == HttpURLConnection.HTTP_SEE_OTHER ||
                 status == 307 || status == 308
             ) {
-                val newUrl = connection.getHeaderField("Location")
-                if (!newUrl.isNullOrEmpty()) {
-                    currentUrl = newUrl
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (!location.isNullOrBlank()) {
+                    currentUrl = URL(url, location).toString()
                     redirects++
-                    connection.disconnect()
                     continue
                 }
             }
             if (status != HttpURLConnection.HTTP_OK) {
-                throw java.io.IOException("HTTP Error $status: ${connection.responseMessage} for $currentUrl")
+                val message = connection.responseMessage ?: "Unknown Error"
+                connection.disconnect()
+                throw IOException("HTTP $status ($message) untuk $currentUrl")
             }
             return connection
         }
-        throw java.io.IOException("Too many redirects ($maxRedirects) for $urlString")
+        throw IOException("Terlalu banyak redirect ($maxRedirects) untuk $urlString")
     }
 
     fun getActiveModelId(): String {
-        return prefs.getString("active_model_id", "gemma-2b-it-gpu-int4") ?: "gemma-2b-it-gpu-int4"
+        val saved = prefs.getString(KEY_ACTIVE_MODEL_ID, DEFAULT_MODEL_ID) ?: DEFAULT_MODEL_ID
+        return if (currentCatalog.any { it.id == saved }) saved else DEFAULT_MODEL_ID
+    }
+
+    fun getActiveModel(): AIModelInfo? {
+        val activeId = getActiveModelId()
+        return _modelsState.value.find { it.id == activeId }
+            ?: currentCatalog.find { it.id == activeId }
+    }
+
+    fun getModelFile(model: AIModelInfo): File {
+        return File(modelsDir, model.localFileName)
     }
 
     fun setActiveModelId(modelId: String) {
-        prefs.edit().putString("active_model_id", modelId).apply()
-        refreshModelStatuses()
+        if (currentCatalog.any { it.id == modelId }) {
+            prefs.edit().putString(KEY_ACTIVE_MODEL_ID, modelId).apply()
+            refreshModelStatuses()
+        }
     }
 
     fun refreshModelStatuses() {
         val activeId = getActiveModelId()
+        val downloadingMap = _modelsState.value.associate { it.id to Pair(it.isDownloading, it.downloadProgress) }
         _modelsState.value = currentCatalog.map { model ->
             val file = File(modelsDir, model.localFileName)
-            val downloaded = file.exists() && file.length() > 0
+            val downloaded = isFileComplete(file, model.expectedSizeBytes)
+            val dlState = downloadingMap[model.id]
             model.copy(
                 isDownloaded = downloaded,
-                isActive = (model.id == activeId)
+                isActive = (model.id == activeId),
+                isDownloading = dlState?.first == true,
+                downloadProgress = if (dlState?.first == true) dlState.second else 0f
             )
         }
     }
 
-    suspend fun fetchRemoteCatalogFromGoogleEdgeGallery(): Result<Unit> {
+    private fun isFileComplete(file: File, expectedSizeBytes: Long): Boolean {
+        if (!file.exists()) return false
+        val length = file.length()
+        if (length <= 0L) return false
+        // Guard against partial/truncated files (require at least 95% of expected size when known)
+        if (expectedSizeBytes > 0L && length < (expectedSizeBytes * 0.95).toLong()) {
+            return false
+        }
+        return true
+    }
+
+    suspend fun fetchRemoteCatalogFromGoogleEdgeGallery(): Result<Int> {
         _isFetchingCatalog.value = true
         return withContext(Dispatchers.IO) {
             try {
-                val galleryUrl = "https://raw.githubusercontent.com/google-ai-edge/gallery/main/models.json"
-                val connection = getRedirectedConnection(galleryUrl)
+                val connection = getRedirectedConnection(HF_LITERT_COMMUNITY_API)
                 val content = connection.inputStream.bufferedReader().use { it.readText() }
                 connection.disconnect()
 
-                val remoteModels = json.decodeFromString<List<AIModelInfo>>(content)
-                if (remoteModels.isNotEmpty()) {
-                    currentCatalog = remoteModels
-                    saveCatalogToStorage(remoteModels)
-                }
+                val repos = json.decodeFromString<List<HfModelRepo>>(content)
+                val discovered = parseUngatedTaskModels(repos)
+
+                val merged = mergeWithDefaultCatalog(discovered)
+                currentCatalog = merged
+                saveCatalogToStorage(merged)
 
                 withContext(Dispatchers.Main) {
                     refreshModelStatuses()
                     _isFetchingCatalog.value = false
                 }
-                Result.success(Unit)
+                Result.success(merged.size)
             } catch (e: Exception) {
+                Log.w(TAG, "Failed fetching remote LiteRT catalog", e)
                 withContext(Dispatchers.Main) {
                     _isFetchingCatalog.value = false
                 }
@@ -193,9 +230,82 @@ class ModelManager(
         }
     }
 
-    suspend fun downloadModel(modelId: String, onProgress: (Float) -> Unit, onComplete: (Boolean) -> Unit) {
+    private fun parseUngatedTaskModels(repos: List<HfModelRepo>): List<AIModelInfo> {
+        val results = mutableListOf<AIModelInfo>()
+        for (repo in repos) {
+            // Strictly allow ONLY ungated (freely downloadable without login/token) repos
+            if (isRepoGated(repo.gated)) continue
+
+            val repoName = repo.id.substringAfter("/")
+            // Skip non-LLM models (e.g. MediaPipe vision/pose landmarker tasks)
+            val lowerRepo = repoName.lowercase()
+            if (lowerRepo.contains("pose") || lowerRepo.contains("vision") || lowerRepo.contains("landmarker")) {
+                continue
+            }
+
+            // Pick a mobile-friendly quantized .task file (skip f32 bloat and web-only bundles)
+            val taskFile = repo.siblings
+                .map { it.rfilename }
+                .firstOrNull { fileName ->
+                    fileName.endsWith(".task", ignoreCase = true) &&
+                        !fileName.contains("-web", ignoreCase = true) &&
+                        !fileName.contains("_f32_", ignoreCase = true) &&
+                        (fileName.contains("_q8_", ignoreCase = true) || fileName.contains("_q4", ignoreCase = true))
+                } ?: continue
+
+            val normalizedId = "${repoName.lowercase().replace(Regex("[^a-z0-9]+"), "-")}-task"
+            val promptFormat = when {
+                lowerRepo.contains("deepseek") -> "deepseek"
+                lowerRepo.contains("tinyllama") -> "zephyr"
+                lowerRepo.contains("phi") -> "phi"
+                else -> "chatml"
+            }
+            val maxTokens = if (taskFile.contains("ekv4096")) 2048 else 1024
+
+            results.add(
+                AIModelInfo(
+                    id = normalizedId,
+                    name = "$repoName (LiteRT .task)",
+                    family = "LiteRT Community",
+                    parameterSize = extractParamSize(repoName),
+                    sizeDisplay = "Open .task",
+                    downloadUrl = "https://huggingface.co/${repo.id}/resolve/main/$taskFile",
+                    localFileName = taskFile,
+                    description = "Model open-source publik dari HuggingFace litert-community (format MediaPipe .task, bebas diunduh tanpa login/token).",
+                    license = "Open Source",
+                    promptFormat = promptFormat,
+                    maxTokens = maxTokens
+                )
+            )
+        }
+        return results
+    }
+
+    private fun isRepoGated(gated: JsonElement?): Boolean {
+        if (gated == null) return false
+        val primitive = gated as? JsonPrimitive ?: return true
+        val boolVal = primitive.booleanOrNull
+        if (boolVal != null) return boolVal
+        // Strings like "auto" or "manual" mean the repo IS gated
+        return primitive.content.isNotBlank() && !primitive.content.equals("false", ignoreCase = true)
+    }
+
+    private fun extractParamSize(name: String): String {
+        val match = Regex("""(\d+(?:\.\d+)?[BMbm])""").find(name)
+        return match?.groupValues?.get(1)?.uppercase() ?: "SLM"
+    }
+
+    suspend fun downloadModel(
+        modelId: String,
+        onProgress: (Float) -> Unit,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
         val model = currentCatalog.find { it.id == modelId } ?: run {
-            onComplete(false)
+            onComplete(false, "Model tidak ditemukan di katalog.")
+            return
+        }
+
+        if (_modelsState.value.find { it.id == modelId }?.isDownloading == true) {
             return
         }
 
@@ -204,47 +314,79 @@ class ModelManager(
         }
 
         withContext(Dispatchers.IO) {
+            val targetFile = File(modelsDir, model.localFileName)
+            val tempFile = File(modelsDir, "${model.localFileName}.part")
+            var connection: HttpURLConnection? = null
             try {
-                val file = File(modelsDir, model.localFileName)
-                val connection = getRedirectedConnection(model.downloadUrl)
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
 
-                val fileLength = connection.contentLengthLong
-                val input = connection.inputStream
-                val output = FileOutputStream(file)
+                connection = getRedirectedConnection(model.downloadUrl)
+                val contentLength = connection.contentLengthLong
+                val expectedLength = if (contentLength > 0L) contentLength else model.expectedSizeBytes
 
-                val buffer = ByteArray(8192)
-                var total: Long = 0
-                var count: Int
+                connection.inputStream.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        var total: Long = 0
+                        var lastReportedPercent = 0
+                        var count: Int
 
-                while (input.read(buffer).also { count = it } != -1) {
-                    total += count
-                    output.write(buffer, 0, count)
-                    if (fileLength > 0) {
-                        val progress = total.toFloat() / fileLength.toFloat()
-                        onProgress(progress)
-                        _modelsState.value = _modelsState.value.map {
-                            if (it.id == modelId) it.copy(downloadProgress = progress) else it
+                        while (input.read(buffer).also { count = it } != -1) {
+                            total += count
+                            output.write(buffer, 0, count)
+                            if (expectedLength > 0L) {
+                                val progress = (total.toFloat() / expectedLength.toFloat()).coerceIn(0.01f, 0.99f)
+                                val percent = (progress * 100).toInt()
+                                if (percent > lastReportedPercent) {
+                                    lastReportedPercent = percent
+                                    onProgress(progress)
+                                    _modelsState.value = _modelsState.value.map {
+                                        if (it.id == modelId) it.copy(downloadProgress = progress) else it
+                                    }
+                                }
+                            }
                         }
+                        output.flush()
                     }
                 }
 
-                output.flush()
-                output.close()
-                input.close()
-                connection.disconnect()
+                if (contentLength > 0L && tempFile.length() != contentLength) {
+                    throw IOException("Unduhan tidak lengkap (${tempFile.length()} / $contentLength bytes).")
+                }
+                if (tempFile.length() == 0L) {
+                    throw IOException("File model kosong (0 bytes).")
+                }
+
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
 
                 withContext(Dispatchers.Main) {
+                    _modelsState.value = _modelsState.value.map {
+                        if (it.id == modelId) it.copy(isDownloading = false, downloadProgress = 1f, isDownloaded = true) else it
+                    }
                     refreshModelStatuses()
-                    onComplete(true)
+                    onComplete(true, null)
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.e(TAG, "Failed downloading model $modelId", e)
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
                 withContext(Dispatchers.Main) {
                     _modelsState.value = _modelsState.value.map {
                         if (it.id == modelId) it.copy(isDownloading = false, downloadProgress = 0f) else it
                     }
-                    onComplete(false)
+                    onComplete(false, e.localizedMessage ?: "Gagal mengunduh model.")
                 }
+            } finally {
+                connection?.disconnect()
             }
         }
     }
@@ -255,6 +397,108 @@ class ModelManager(
         if (file.exists()) {
             file.delete()
         }
+        val partFile = File(modelsDir, "${model.localFileName}.part")
+        if (partFile.exists()) {
+            partFile.delete()
+        }
         refreshModelStatuses()
+    }
+
+    @Serializable
+    private data class HfModelRepo(
+        val id: String,
+        val gated: JsonElement? = null,
+        val siblings: List<HfSibling> = emptyList()
+    )
+
+    @Serializable
+    private data class HfSibling(
+        val rfilename: String
+    )
+
+    companion object {
+        private const val TAG = "ModelManager"
+        private const val KEY_ACTIVE_MODEL_ID = "active_model_id"
+        private const val HF_LITERT_COMMUNITY_API =
+            "https://huggingface.co/api/models?author=litert-community&limit=50&full=true"
+
+        const val DEFAULT_MODEL_ID = "qwen2.5-0.5b-instruct-task"
+
+        /**
+         * Curated catalog of 100% freely downloadable (ungated, open-license, no login/token)
+         * MediaPipe .task LLM bundles hosted on HuggingFace litert-community.
+         */
+        val DEFAULT_MODELS: List<AIModelInfo> = listOf(
+            AIModelInfo(
+                id = "qwen2.5-0.5b-instruct-task",
+                name = "Qwen 2.5 0.5B Instruct",
+                family = "Alibaba Qwen",
+                parameterSize = "0.5B",
+                sizeDisplay = "521 MB",
+                downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                localFileName = "Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                description = "Direkomendasikan untuk mayoritas HP Android (RAM 4GB+). Ringan, cepat, mendukung Bahasa Indonesia & Inggris, bebas diunduh tanpa login/token.",
+                license = "Apache 2.0",
+                promptFormat = "chatml",
+                maxTokens = 1024,
+                expectedSizeBytes = 546_660_344L
+            ),
+            AIModelInfo(
+                id = "qwen2.5-1.5b-instruct-task",
+                name = "Qwen 2.5 1.5B Instruct",
+                family = "Alibaba Qwen",
+                parameterSize = "1.5B",
+                sizeDisplay = "1.5 GB",
+                downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                localFileName = "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                description = "Kualitas analisis keuangan & Bahasa Indonesia terbaik (disarankan RAM 6GB+). Format resmi MediaPipe .task, bebas diunduh tanpa login/token.",
+                license = "Apache 2.0",
+                promptFormat = "chatml",
+                maxTokens = 1024,
+                expectedSizeBytes = 1_597_913_616L
+            ),
+            AIModelInfo(
+                id = "smollm-135m-instruct-task",
+                name = "SmolLM 135M Instruct",
+                family = "HuggingFaceTB",
+                parameterSize = "135M",
+                sizeDisplay = "159 MB",
+                downloadUrl = "https://huggingface.co/litert-community/SmolLM-135M-Instruct/resolve/main/SmolLM-135M-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                localFileName = "SmolLM-135M-Instruct_multi-prefill-seq_q8_ekv1280.task",
+                description = "Model super kecil & instan (159 MB) untuk uji coba cepat atau perangkat dengan RAM terbatas. Format MediaPipe .task, 100% bebas diunduh.",
+                license = "Apache 2.0",
+                promptFormat = "chatml",
+                maxTokens = 1024,
+                expectedSizeBytes = 166_754_726L
+            ),
+            AIModelInfo(
+                id = "deepseek-r1-qwen-1.5b-task",
+                name = "DeepSeek-R1 Distill Qwen 1.5B",
+                family = "DeepSeek",
+                parameterSize = "1.5B",
+                sizeDisplay = "1.7 GB",
+                downloadUrl = "https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-1.5B/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B_multi-prefill-seq_q8_ekv1280.task",
+                localFileName = "DeepSeek-R1-Distill-Qwen-1.5B_multi-prefill-seq_q8_ekv1280.task",
+                description = "Model reasoning berbasis Qwen 1.5B (MIT, dominan logika/Inggris; untuk obrolan Bahasa Indonesia paling luwes disarankan Qwen 2.5 1.5B/0.5B).",
+                license = "MIT",
+                promptFormat = "deepseek",
+                maxTokens = 1024,
+                expectedSizeBytes = 1_861_094_737L
+            ),
+            AIModelInfo(
+                id = "tinyllama-1.1b-chat-task",
+                name = "TinyLlama 1.1B Chat",
+                family = "TinyLlama",
+                parameterSize = "1.1B",
+                sizeDisplay = "1.1 GB",
+                downloadUrl = "https://huggingface.co/litert-community/TinyLlama-1.1B-Chat-v1.0/resolve/main/TinyLlama-1.1B-Chat-v1.0_multi-prefill-seq_q8_ekv1280.task",
+                localFileName = "TinyLlama-1.1B-Chat-v1.0_multi-prefill-seq_q8_ekv1280.task",
+                description = "Model chat 1.1B ringan berlisensi Apache 2.0 dalam format MediaPipe .task. Bebas diunduh tanpa akun atau token.",
+                license = "Apache 2.0",
+                promptFormat = "zephyr",
+                maxTokens = 1024,
+                expectedSizeBytes = 1_148_331_545L
+            )
+        )
     }
 }

@@ -9,4 +9,5 @@ interface LocalLLMEngine {
     suspend fun generate(prompt: String): String
     suspend fun unloadModel()
     fun isLoaded(): Boolean
+    fun isModelAvailable(): Boolean = isLoaded()
 }

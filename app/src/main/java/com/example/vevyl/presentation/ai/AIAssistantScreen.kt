@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,21 +22,34 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,10 +63,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.vevyl.ai.planner.StepStatus
+import com.example.vevyl.ai.tools.ParsedTransactionProposal
+import com.example.vevyl.domain.model.Transaction
 import com.example.vevyl.presentation.common.CurrencyFormatter
 import com.example.vevyl.presentation.common.vevylViewModel
-
-import androidx.compose.material3.OutlinedButton
 
 @Composable
 fun AIAssistantScreen(
@@ -62,12 +78,15 @@ fun AIAssistantScreen(
             walletRepository = container.walletRepository,
             categoryRepository = container.categoryRepository,
             budgetRepository = container.budgetRepository,
-            localLLMEngine = container.localLLMEngine
+            localLLMEngine = container.localLLMEngine,
+            modelManager = container.modelManager,
+            chatHistoryStorage = container.chatHistoryStorage
         )
     }
 ) {
     val state by viewModel.uiState.collectAsState()
     var inputText by remember { mutableStateOf("") }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(state.messages.size) {
@@ -77,11 +96,11 @@ fun AIAssistantScreen(
     }
 
     val suggestedQuestions = listOf(
+        "Beli kopi 20k, cek jajan dulu, jika habis pakai dana darurat",
+        "Misalkan beli es krim 20k rekomendasi pakai bagian mana?",
         "Berapa pengeluaran saya bulan ini?",
-        "Kategori pengeluaran terbesar?",
         "Berapa sisa budget bulan ini?",
-        "Rincian saldo dompet saya",
-        "Beli makan siang 25rb pakai Cash"
+        "Rincian saldo dompet saya"
     )
 
     Scaffold(
@@ -99,8 +118,11 @@ fun AIAssistantScreen(
                     items(suggestedQuestions) { question ->
                         AssistChip(
                             onClick = {
-                                viewModel.sendMessage(question)
+                                if (!state.isProcessing) {
+                                    viewModel.sendMessage(question)
+                                }
                             },
+                            enabled = !state.isProcessing,
                             label = { Text(question) }
                         )
                     }
@@ -115,25 +137,38 @@ fun AIAssistantScreen(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("Tanyakan atau catat transaksi...") },
+                        placeholder = { Text("Ngobrol atau tanya keuanganmu di sini...") },
                         modifier = Modifier.weight(1f),
                         singleLine = true
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            if (inputText.isNotBlank()) {
-                                viewModel.sendMessage(inputText)
-                                inputText = ""
-                            }
-                        },
-                        enabled = inputText.isNotBlank() && !state.isProcessing
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Kirim",
-                            tint = if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else Color.Gray
-                        )
+                    if (state.isProcessing) {
+                        IconButton(
+                            onClick = { viewModel.cancelCurrentPrompt() }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.StopCircle,
+                                contentDescription = "Batalkan Prompt",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (inputText.isNotBlank()) {
+                                    viewModel.sendMessage(inputText)
+                                    inputText = ""
+                                }
+                            },
+                            enabled = inputText.isNotBlank()
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Kirim",
+                                tint = if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else Color.Gray
+                            )
+                        }
                     }
                 }
             }
@@ -161,21 +196,53 @@ fun AIAssistantScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
+                        val statusText = if (state.isModelLoaded && !state.activeModelName.isNullOrBlank()) {
+                            "Aktif: ${state.activeModelName} • 100% Offline"
+                        } else {
+                            "Mode Fakta Terstruktur • Unduh model .task gratis untuk AI generatif"
+                        }
                         Text(
-                            text = "Vevyl Local AI Engine • Privat & On-Device",
+                            text = statusText,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f)
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = onNavigateToModelManagement,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(imageVector = Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Kelola Model AI (AI Edge Gallery)", style = MaterialTheme.typography.labelMedium)
+                        OutlinedButton(
+                            onClick = onNavigateToModelManagement,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Kelola Model AI", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { showClearHistoryDialog = true },
+                            enabled = state.hasHistoryToClear
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Hapus Riwayat Chat",
+                                tint = if (state.hasHistoryToClear) MaterialTheme.colorScheme.error else Color.Gray,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Hapus Chat",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (state.hasHistoryToClear) MaterialTheme.colorScheme.error else Color.Gray
+                            )
+                        }
                     }
                 }
             }
@@ -193,7 +260,10 @@ fun AIAssistantScreen(
                     ChatMessageBubble(
                         message = msg,
                         onConfirmProposal = { proposal ->
-                            viewModel.confirmProposal(proposal)
+                            viewModel.confirmProposal(msg.id, proposal)
+                        },
+                        onUndoAutoTransactions = { txs ->
+                            viewModel.undoAutoExecutedTransactions(msg.id, txs)
                         }
                     )
                 }
@@ -202,27 +272,76 @@ fun AIAssistantScreen(
                     item {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(8.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Vevyl AI sedang menganalisis data...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Vevyl lagi mikir & Sebentar ya...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                onClick = { viewModel.cancelCurrentPrompt() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Batalkan",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            title = { Text("Hapus Semua Riwayat Chat?") },
+            text = {
+                Text(
+                    "Apakah kamu yakin ingin menghapus semua riwayat percakapan dengan Vevyl AI? Semua pesan yang sudah tercatat akan dihapus permanen."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.clearChatHistory()
+                        showClearHistoryDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Ya, Hapus Semua")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatMessageBubble(
     message: ChatMessage,
-    onConfirmProposal: (com.example.vevyl.ai.tools.ParsedTransactionProposal) -> Unit
+    onConfirmProposal: (ParsedTransactionProposal) -> Unit,
+    onUndoAutoTransactions: (List<Transaction>) -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
 
@@ -249,7 +368,7 @@ fun ChatMessageBubble(
         }
 
         Card(
-            modifier = Modifier.fillMaxWidth(0.85f),
+            modifier = Modifier.fillMaxWidth(0.88f),
             colors = CardDefaults.cardColors(
                 containerColor = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
             ),
@@ -262,33 +381,227 @@ fun ChatMessageBubble(
                     color = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                message.proposal?.let { proposal ->
+                // Structured Execution Plan Trace Card
+                if (message.executedSteps.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                text = "Kerangka & Eksekusi AI",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            message.planGoal?.let { goal ->
+                                Text(
+                                    text = goal,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            message.executedSteps.forEach { step ->
+                                val (icon, tint) = when (step.status) {
+                                    StepStatus.SUCCESS -> Icons.Default.CheckCircle to Color(0xFF2E7D32)
+                                    StepStatus.EXECUTED_DB -> Icons.Default.Save to Color(0xFF1565C0)
+                                    StepStatus.INSUFFICIENT -> Icons.Default.WarningAmber to Color(0xFFE65100)
+                                    StepStatus.NEEDS_CONFIRMATION -> Icons.AutoMirrored.Filled.HelpOutline to Color(
+                                        0xFF6A1B9A
+                                    )
+
+                                    StepStatus.SKIPPED -> Icons.Default.RemoveCircleOutline to Color.Gray
+                                }
+                                Row(
+                                    modifier = Modifier.padding(vertical = 3.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = tint,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Column {
+                                        Text(
+                                            text = "${step.stepNumber}. ${step.title}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (step.status == StepStatus.SKIPPED) Color.Gray else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = step.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (step.status == StepStatus.SKIPPED) Color.Gray else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Auto-Executed DB Transaction(s) Card (with Undo)
+                val autoSavedList = message.executedTransactions.ifEmpty {
+                    listOfNotNull(message.executedTransaction)
+                }
+                if (autoSavedList.isNotEmpty()) {
+                    val totalSaved = autoSavedList.sumOf { it.amount }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (message.isAutoTxUndone) {
+                                MaterialTheme.colorScheme.surface
+                            } else {
+                                Color(0xFFE8F5E9)
+                            }
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = when {
+                                        message.isAutoTxUndone -> "Transaksi Dibatalkan"
+                                        autoSavedList.size > 1 -> "${autoSavedList.size} Transaksi Tersimpan ke DB"
+                                        else -> "Tersimpan Otomatis ke DB"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (message.isAutoTxUndone) Color.Gray else Color(0xFF1B5E20),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!message.isAutoTxUndone) {
+                                    TextButton(
+                                        onClick = { onUndoAutoTransactions(autoSavedList) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Undo,
+                                            contentDescription = "Batalkan",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Urungkan",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                            if (autoSavedList.size == 1) {
+                                val savedTx = autoSavedList.first()
+                                Text(
+                                    text = "Nominal: ${CurrencyFormatter.formatRupiah(savedTx.amount)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.Black
+                                )
+                                Text(
+                                    text = "Kategori: ${savedTx.categoryName ?: "Umum"} • Dompet: ${savedTx.walletName ?: "Cash"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.DarkGray
+                                )
+                            } else {
+                                autoSavedList.forEach { tx ->
+                                    Text(
+                                        text = "• ${tx.description ?: "Transaksi"}: ${CurrencyFormatter.formatRupiah(tx.amount)} (${tx.categoryName ?: "Umum"})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.Black
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Total: ${CurrencyFormatter.formatRupiah(totalSaved)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF1B5E20)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Confirmation Proposal Card with Selectable Alternative Options
+                message.proposal?.let { initialProposal ->
+                    var selectedProposal by remember(message.id) { mutableStateOf(initialProposal) }
+
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = "Konfirmasi Transaksi",
+                                text = if (message.isProposalConfirmed) "Transaksi Dikonfirmasi" else "Konfirmasi & Pilihan Sumber Dana",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = "Nominal: ${CurrencyFormatter.formatRupiah(proposal.amount)}")
-                            Text(text = "Kategori: ${proposal.categoryName ?: "Umum"}")
-                            Text(text = "Dompet: ${proposal.walletName ?: "Cash"}")
-                            Text(text = "Catatan: ${proposal.description ?: "-"}")
+                            Text(text = "Nominal: ${CurrencyFormatter.formatRupiah(selectedProposal.amount)}")
+                            Text(text = "Kategori: ${selectedProposal.categoryName ?: "Umum"}")
+                            Text(text = "Dompet: ${selectedProposal.walletName ?: "Cash"}")
+                            Text(text = "Catatan: ${selectedProposal.description ?: "-"}")
+
+                            if (message.alternativeOptions.isNotEmpty() && !message.isProposalConfirmed) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Pilih opsi sumber dana lain yang tersedia:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    message.alternativeOptions.forEach { option ->
+                                        val isSelected =
+                                            (option.walletName == null || option.walletName.equals(
+                                                selectedProposal.walletName,
+                                                ignoreCase = true
+                                            )) &&
+                                                    (option.categoryName == null || option.categoryName.equals(
+                                                        selectedProposal.categoryName,
+                                                        ignoreCase = true
+                                                    ))
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = {
+                                                selectedProposal = selectedProposal.copy(
+                                                    walletName = option.walletName ?: selectedProposal.walletName,
+                                                    categoryName = option.categoryName ?: selectedProposal.categoryName
+                                                )
+                                            },
+                                            label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                            }
 
                             Spacer(modifier = Modifier.height(10.dp))
 
                             Button(
-                                onClick = { onConfirmProposal(proposal) },
+                                onClick = { onConfirmProposal(selectedProposal) },
+                                enabled = !message.isProposalConfirmed,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(imageVector = Icons.Default.Check, contentDescription = null)
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Konfirmasi Simpan")
+                                Text(if (message.isProposalConfirmed) "Sudah Disimpan" else "Konfirmasi Simpan")
                             }
                         }
                     }
