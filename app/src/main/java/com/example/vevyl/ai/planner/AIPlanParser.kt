@@ -1,5 +1,6 @@
 package com.example.vevyl.ai.planner
 
+import com.example.vevyl.presentation.common.CurrencyFormatter
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -370,9 +371,11 @@ object AIPlanParser {
         val txType = if (isIncome) "INCOME" else "EXPENSE"
 
         val segments = userInput
-            .split(Regex("""[,;\n]+|\s+(?:sama|dan|serta|\+)\s+""", RegexOption.IGNORE_CASE))
+            .split(Regex("""[,;\n]+|\s+(?:sama|dan|serta|lalu|kemudian|\+)\s+""", RegexOption.IGNORE_CASE))
             .map { it.trim() }
             .filter { it.isNotBlank() }
+
+        val categoryOverrides = extractCategoryOverrides(userInput, expenseCategories)
 
         val extractedItems = mutableListOf<Pair<String, Long>>()
         for (segment in segments) {
@@ -386,7 +389,8 @@ object AIPlanParser {
 
         val steps = if (extractedItems.size == 1) {
             val (itemName, amount) = extractedItems.first()
-            val category = inferCategoryForItem(itemName, userInput, isIncome, expenseCategories, incomeCategories)
+            val category = resolveOverrideCategory(itemName, categoryOverrides)
+                ?: inferCategoryForItem(itemName, userInput, isIncome, expenseCategories, incomeCategories)
             listOf(
                 PlanStep(
                     id = 1,
@@ -409,7 +413,8 @@ object AIPlanParser {
             )
         } else {
             extractedItems.mapIndexed { idx, (itemName, amount) ->
-                val category = inferCategoryForItem(itemName, userInput, isIncome, expenseCategories, incomeCategories)
+                val category = resolveOverrideCategory(itemName, categoryOverrides)
+                    ?: inferCategoryForItem(itemName, userInput, isIncome, expenseCategories, incomeCategories)
                 PlanStep(
                     id = idx + 1,
                     action = "EXECUTE_TRANSACTION",
@@ -424,10 +429,11 @@ object AIPlanParser {
         }
 
         val total = extractedItems.sumOf { it.second }
+        val formattedTotal = CurrencyFormatter.formatRupiah(total)
         val goal = if (extractedItems.size == 1) {
-            "Catat ${extractedItems.first().first} (Rp$total)"
+            "Catat ${extractedItems.first().first} ($formattedTotal)"
         } else {
-            "Catat ${extractedItems.size} item transaksi (Total Rp$total)"
+            "Catat ${extractedItems.size} item transaksi (Total $formattedTotal)"
         }
 
         return AIExecutionPlan(
@@ -437,13 +443,73 @@ object AIPlanParser {
         )
     }
 
+    private fun extractCategoryOverrides(
+        userInput: String,
+        expenseCategories: List<String>
+    ): Map<String, String> {
+        if (expenseCategories.isEmpty()) return emptyMap()
+        val overrides = mutableMapOf<String, String>()
+        val clauses = userInput.split(Regex("""[,;.\n]+""")).map { it.trim() }.filter { it.isNotBlank() }
+        val sortedCats = expenseCategories.sortedByDescending { it.length }
+
+        // Matches explicit placement instructions like:
+        // "oh iya untuk lauk taruh saja di jajan tidak usah di kebutuhan pokok dulu"
+        val placementRegex = Regex(
+            """(?i)(?:untuk|buat|kalau|kalo|khusus)?\s*([a-zA-Z]+(?:\s+[a-zA-Z]+)?)\s+(?:tolong\s+)?(?:taruh|taro|masukin|masukkan|masuk|simpan|catat|alokasikan|pindahkan|pindah)\s+(?:saja\s+|aja\s+)?(?:ke|di)\s+(.+)"""
+        )
+
+        for (clause in clauses) {
+            val match = placementRegex.find(clause) ?: continue
+            val itemKey = match.groupValues[1]
+                .replace(Regex("""(?i)\b(oh|iya|ya|yang|itu|ini|nya|saja|aja)\b"""), "")
+                .trim()
+                .lowercase()
+            if (itemKey.length < 2) continue
+
+            // Ignore negated portion (e.g. "tidak usah di kebutuhan pokok", "jangan di ...", "bukan di ...")
+            val positiveTail = match.groupValues[2]
+                .split(Regex("""(?i)\b(?:tidak\s+usah|nggak\s+usah|gak\s+usah|ga\s+usah|jangan|bukan)\b"""))
+                .firstOrNull()
+                ?.trim()
+                ?.lowercase()
+                .orEmpty()
+            if (positiveTail.isBlank()) continue
+
+            val matchedCat = sortedCats.find { cat ->
+                positiveTail.contains(cat.lowercase())
+            } ?: sortedCats.find { cat ->
+                val firstWord = cat.lowercase().split(Regex("""[\s&/,]+""")).firstOrNull { it.length >= 4 }
+                firstWord != null && positiveTail.contains(firstWord)
+            }
+
+            if (matchedCat != null) {
+                overrides[itemKey] = matchedCat
+            }
+        }
+        return overrides
+    }
+
+    private fun resolveOverrideCategory(
+        itemName: String,
+        overrides: Map<String, String>
+    ): String? {
+        if (overrides.isEmpty()) return null
+        val lowerItem = itemName.lowercase()
+        return overrides.entries.firstOrNull { (key, _) ->
+            lowerItem == key || lowerItem.contains(key) || key.contains(lowerItem)
+        }?.value
+    }
+
     private fun cleanItemLabel(segment: String): String {
         // Strip leading intro phrases like "saya beli kebuthan kost yaitu beras 75k" -> "beras 75k"
         val afterIntro = segment
             .replace(Regex("""(?i)^.*?(?:\byaitu\b|\bberupa\b|\bantara lain\b|:)\s*"""), "")
+        // Remove ONLY currency amounts (e.g. "75k", "Rp75.000", "20000"), preserving quantity units like "1 kg"
         val withoutAmount = afterIntro
-            .replace(Regex("""(?i)(?:rp\.?\s*)?\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)?"""), "")
-            .replace(Regex("""(?i)\b(tolong|di\s*catat|dicatat|catat|saya|aku|mau|ingin|beli|membeli|bayar|membayar|pakai|pake|dari|untuk|buat|sama|dan|yang|dong|ya|tadi|barusan|sudah)\b"""), "")
+            .replace(Regex("""(?i)(?<![a-zA-Z0-9])(?:rp\.?\s*)?\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)(?![a-zA-Z])"""), "")
+            .replace(Regex("""(?i)\brp\.?\s*\d[\d.,]*"""), "")
+            .replace(Regex("""\b\d{4,}\b"""), "")
+            .replace(Regex("""(?i)\b(tolong|di\s*catat|dicatat|catat|saya|aku|mau|ingin|beli|membeli|bayar|membayar|pakai|pake|dari|untuk|buat|sama|dan|lalu|terus|kemudian|seharga|harga|senilai|sebesar|yang|dong|ya|tadi|barusan|sudah)\b"""), "")
             .replace(Regex("""\s+"""), " ")
             .trim()
             .trim(',', '.', '-', ':')
@@ -530,15 +596,21 @@ object AIPlanParser {
     }
 
     fun extractAmountFromText(lowerText: String): Long {
-        val jtMatch = Regex("""(\d+(?:[.,]\d+)?)\s*(jt|juta)""").find(lowerText)
+        // Negative lookahead (?![a-zA-Z]) prevents matching units like "1 kg" as "1k" or "10 km" as "10k"
+        val jtMatch = Regex("""(?<![a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*(jt|juta)(?![a-zA-Z])""").find(lowerText)
         if (jtMatch != null) {
             val value = jtMatch.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return 0L
             return (value * 1_000_000L).toLong()
         }
-        val kMatch = Regex("""(\d+(?:[.,]\d+)?)\s*(k|rb|ribu)""").find(lowerText)
+        val kMatch = Regex("""(?<![a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*(k|rb|ribu)(?![a-zA-Z])""").find(lowerText)
         if (kMatch != null) {
             val value = kMatch.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return 0L
             return (value * 1_000L).toLong()
+        }
+        val rpPlainMatch = Regex("""rp\.?\s*(\d[\d.]*)""").find(lowerText)
+        if (rpPlainMatch != null) {
+            val digits = rpPlainMatch.groupValues[1].replace(".", "")
+            digits.toLongOrNull()?.let { if (it > 0L) return it }
         }
         val plainMatch = Regex("""\b(\d{4,})\b""").find(lowerText.replace(".", ""))
         if (plainMatch != null) {
@@ -574,7 +646,8 @@ object AIPlanParser {
             .find(userInput)
         if (buyMatch != null) {
             val raw = buyMatch.groupValues[1]
-                .replace(Regex("""\b\d+\s*(k|rb|ribu|jt|juta)?\b""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""(?<![a-zA-Z0-9])\d+(?:[.,]\d+)?\s*(k|rb|ribu|jt|juta)(?![a-zA-Z])""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\b\d{4,}\b"""), "")
                 .trim()
                 .trimEnd(',', '.', '?')
             if (raw.isNotBlank()) {

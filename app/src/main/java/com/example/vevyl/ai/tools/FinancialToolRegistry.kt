@@ -430,13 +430,17 @@ class FinancialToolRegistry(
         val lower = input.lowercase()
 
         var amount = 0L
-        val kRegex = Regex("""(\d+)\s*(k|rb|ribu)""", RegexOption.IGNORE_CASE)
+        val jtRegex = Regex("""(?<![a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*(jt|juta)(?![a-zA-Z])""", RegexOption.IGNORE_CASE)
+        val jtMatch = jtRegex.find(lower)
+        val kRegex = Regex("""(?<![a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*(k|rb|ribu)(?![a-zA-Z])""", RegexOption.IGNORE_CASE)
         val kMatch = kRegex.find(lower)
-        if (kMatch != null) {
-            amount = kMatch.groupValues[1].toLongOrNull()?.times(1000L) ?: 0L
+        if (jtMatch != null) {
+            amount = ((jtMatch.groupValues[1].replace(',', '.').toDoubleOrNull() ?: 0.0) * 1_000_000.0).toLong()
+        } else if (kMatch != null) {
+            amount = ((kMatch.groupValues[1].replace(',', '.').toDoubleOrNull() ?: 0.0) * 1_000.0).toLong()
         } else {
-            val digitRegex = Regex("""\b(\d+)\b""")
-            val digitMatch = digitRegex.find(lower)
+            val digitRegex = Regex("""\b(\d{4,})\b""")
+            val digitMatch = digitRegex.find(lower.replace(".", ""))
             if (digitMatch != null) {
                 amount = digitMatch.groupValues[1].toLongOrNull() ?: 0L
             }
