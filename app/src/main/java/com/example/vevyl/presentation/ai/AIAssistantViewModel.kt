@@ -30,6 +30,7 @@ data class ChatMessage(
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
     val proposal: ParsedTransactionProposal? = null,
+    val pendingProposals: List<ParsedTransactionProposal> = emptyList(),
     val planGoal: String? = null,
     val executedSteps: List<ExecutedStepTrace> = emptyList(),
     val executedTransaction: Transaction? = null,
@@ -129,6 +130,7 @@ class AIAssistantViewModel(
                     sender = MessageSender.ASSISTANT,
                     text = response.replyText,
                     proposal = response.transactionProposal,
+                    pendingProposals = response.pendingProposals,
                     planGoal = response.planGoal,
                     executedSteps = response.executedSteps,
                     executedTransaction = response.executedTransaction,
@@ -197,36 +199,51 @@ class AIAssistantViewModel(
         }
     }
 
-    fun confirmProposal(messageId: String, proposal: ParsedTransactionProposal) {
+    fun confirmProposals(messageId: String, proposals: List<ParsedTransactionProposal>) {
+        if (proposals.isEmpty()) return
         viewModelScope.launch {
             val wallets = walletRepository.getActiveWallets().first()
-            val categories = categoryRepository.getCategoriesByType(proposal.type).first()
+            var savedCount = 0
+            var lastError: String? = null
 
-            val walletId = wallets.find { it.name.equals(proposal.walletName, ignoreCase = true) }?.id
-                ?: wallets.firstOrNull()?.id ?: 1L
+            for (proposal in proposals) {
+                val categories = categoryRepository.getCategoriesByType(proposal.type).first()
+                val walletId = wallets.find { it.name.equals(proposal.walletName, ignoreCase = true) }?.id
+                    ?: wallets.firstOrNull()?.id ?: 1L
+                val categoryId = categories.find { it.name.equals(proposal.categoryName, ignoreCase = true) }?.id
+                    ?: categories.firstOrNull()?.id
 
-            val categoryId = categories.find { it.name.equals(proposal.categoryName, ignoreCase = true) }?.id
-                ?: categories.firstOrNull()?.id
+                val transaction = Transaction(
+                    id = UUID.randomUUID().toString(),
+                    walletId = walletId,
+                    categoryId = categoryId,
+                    type = proposal.type,
+                    amount = proposal.amount,
+                    description = proposal.description,
+                    transactionDate = System.currentTimeMillis()
+                )
+                val result = transactionRepository.addTransaction(transaction)
+                if (result.isSuccess) {
+                    savedCount++
+                } else {
+                    lastError = result.exceptionOrNull()?.message
+                }
+            }
 
-            val transaction = Transaction(
-                id = UUID.randomUUID().toString(),
-                walletId = walletId,
-                categoryId = categoryId,
-                type = proposal.type,
-                amount = proposal.amount,
-                description = proposal.description,
-                transactionDate = System.currentTimeMillis()
-            )
-
-            val result = transactionRepository.addTransaction(transaction)
-            val replyText = if (result.isSuccess) {
-                "Sip, beres! Transaksinya udah tersimpan rapi (Dompet: ${proposal.walletName ?: "Cash"}, Kategori: ${proposal.categoryName ?: "Umum"}) 👍"
+            val allOk = savedCount == proposals.size
+            val first = proposals.first()
+            val replyText = if (allOk) {
+                if (proposals.size > 1) {
+                    "Sip, beres! Semua ${proposals.size} transaksi udah tersimpan rapi (Dompet: ${first.walletName ?: "Cash"}, Kategori: ${first.categoryName ?: "Umum"}) 👍"
+                } else {
+                    "Sip, beres! Transaksinya udah tersimpan rapi (Dompet: ${first.walletName ?: "Cash"}, Kategori: ${first.categoryName ?: "Umum"}) 👍"
+                }
             } else {
-                "Waduh, gagal nyimpen transaksi nih: ${result.exceptionOrNull()?.message}"
+                "Waduh, gagal nyimpen sebagian transaksi nih ($savedCount/${proposals.size} tersimpan): $lastError"
             }
 
             val updated = _uiState.value.messages.map { msg ->
-                if (msg.id == messageId && result.isSuccess) msg.copy(isProposalConfirmed = true) else msg
+                if (msg.id == messageId && allOk) msg.copy(isProposalConfirmed = true) else msg
             } + ChatMessage(sender = MessageSender.ASSISTANT, text = replyText)
 
             updateMessages(updated, persist = true)

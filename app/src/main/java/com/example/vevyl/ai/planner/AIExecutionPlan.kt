@@ -55,6 +55,7 @@ data class PlanExecutionResult(
     val executedTransaction: Transaction? = null,
     val executedTransactions: List<Transaction> = emptyList(),
     val transactionProposal: ParsedTransactionProposal? = null,
+    val pendingProposals: List<ParsedTransactionProposal> = emptyList(),
     val alternativeOptions: List<AlternativeOption> = emptyList(),
     val deterministicSummary: String = ""
 )

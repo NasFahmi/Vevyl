@@ -92,6 +92,7 @@ open class ChatHistoryStorage(
         val text: String,
         val timestamp: Long,
         val proposal: StoredProposal? = null,
+        val pendingProposals: List<StoredProposal> = emptyList(),
         val planGoal: String? = null,
         val executedSteps: List<StoredStepTrace> = emptyList(),
         val executedTransaction: StoredTransaction? = null,
@@ -144,15 +145,8 @@ open class ChatHistoryStorage(
         sender = sender.name,
         text = text,
         timestamp = timestamp,
-        proposal = proposal?.let {
-            StoredProposal(
-                type = it.type.name,
-                amount = it.amount,
-                categoryName = it.categoryName,
-                walletName = it.walletName,
-                description = it.description
-            )
-        },
+        proposal = proposal?.toStoredProposal(),
+        pendingProposals = pendingProposals.map { it.toStoredProposal() },
         planGoal = planGoal,
         executedSteps = executedSteps.map {
             StoredStepTrace(
@@ -181,15 +175,8 @@ open class ChatHistoryStorage(
         sender = runCatching { MessageSender.valueOf(sender) }.getOrDefault(MessageSender.ASSISTANT),
         text = text,
         timestamp = timestamp,
-        proposal = proposal?.let {
-            ParsedTransactionProposal(
-                type = runCatching { CategoryType.valueOf(it.type) }.getOrDefault(CategoryType.EXPENSE),
-                amount = it.amount,
-                categoryName = it.categoryName,
-                walletName = it.walletName,
-                description = it.description
-            )
-        },
+        proposal = proposal?.toDomainProposal(),
+        pendingProposals = pendingProposals.map { it.toDomainProposal() },
         planGoal = planGoal,
         executedSteps = executedSteps.map {
             ExecutedStepTrace(
@@ -211,6 +198,22 @@ open class ChatHistoryStorage(
         },
         isProposalConfirmed = isProposalConfirmed,
         isAutoTxUndone = isAutoTxUndone
+    )
+
+    private fun ParsedTransactionProposal.toStoredProposal(): StoredProposal = StoredProposal(
+        type = type.name,
+        amount = amount,
+        categoryName = categoryName,
+        walletName = walletName,
+        description = description
+    )
+
+    private fun StoredProposal.toDomainProposal(): ParsedTransactionProposal = ParsedTransactionProposal(
+        type = runCatching { CategoryType.valueOf(type) }.getOrDefault(CategoryType.EXPENSE),
+        amount = amount,
+        categoryName = categoryName,
+        walletName = walletName,
+        description = description
     )
 
     private fun Transaction.toStoredTx(): StoredTransaction = StoredTransaction(

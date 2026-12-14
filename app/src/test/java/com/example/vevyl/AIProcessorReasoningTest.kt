@@ -415,6 +415,51 @@ class AIProcessorReasoningTest {
     }
 
     @Test
+    fun multiItemWhenJajanExhausted_savesBerasAndQueuesBothKopiAndLaukForConfirmation() = runBlocking {
+        val savedTransactions = mutableListOf<Transaction>()
+        val categories = listOf(
+            Category(id = 1L, name = "Kebutuhan Pokok", type = CategoryType.EXPENSE, icon = "restaurant", color = "#F44336"),
+            Category(id = 2L, name = "Jajan", type = CategoryType.EXPENSE, icon = "local_cafe", color = "#FF9800")
+        )
+        val registry = createFakeRegistry(
+            wallets = listOf(
+                Wallet(id = 1L, name = "Cash", type = "CASH", initialBalance = 1_000_000L, currentBalance = 1_000_000L)
+            ),
+            budgets = listOf(
+                Budget(id = 1L, categoryId = 1L, categoryName = "Kebutuhan Pokok", year = 2026, month = 12, amountLimit = 500_000L, spentAmount = 0L),
+                Budget(id = 2L, categoryId = 2L, categoryName = "Jajan", year = 2026, month = 12, amountLimit = 450_000L, spentAmount = 450_000L)
+            ),
+            categories = categories,
+            savedTransactions = savedTransactions
+        )
+
+        val noModelLlm = object : LocalLLMEngine {
+            override suspend fun loadModel(modelPath: String) = false
+            override suspend fun generate(prompt: String) = ""
+            override suspend fun unloadModel() {}
+            override fun isLoaded() = false
+            override fun isModelAvailable() = false
+        }
+
+        val processor = AIProcessor(registry, noModelLlm)
+        val response = processor.processQuery(
+            "Saya beli beras 1 kg 75k, lalu beli kopi 10k, dan lauk seharga 20k, oh iya untuk lauk taruh saja di jajan tidak usah di kebutuhan pokok dulu"
+        )
+
+        assertEquals("Beras must be saved immediately", 1, savedTransactions.size)
+        assertEquals(75_000L, savedTransactions.first().amount)
+        assertEquals("Beras 1 kg", savedTransactions.first().description)
+
+        assertEquals("Both Kopi and Lauk must be queued for confirmation (loop must not abort at Kopi)", 2, response.pendingProposals.size)
+        assertEquals(10_000L, response.pendingProposals[0].amount)
+        assertEquals("Kopi", response.pendingProposals[0].description)
+        assertEquals(20_000L, response.pendingProposals[1].amount)
+        assertEquals("Lauk", response.pendingProposals[1].description)
+        assertEquals("Jajan", response.pendingProposals[1].categoryName)
+        assertEquals("All 3 steps must be evaluated and shown in trace", 3, response.executedSteps.size)
+    }
+
+    @Test
     fun coffeePrompt_whenJajanExhaustedAndEmergencyFundAvailable_asksConfirmationWithOptions() = runBlocking {
         val savedTransactions = mutableListOf<Transaction>()
         val registry = createFakeRegistry(

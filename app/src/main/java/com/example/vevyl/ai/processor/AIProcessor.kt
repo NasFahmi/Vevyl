@@ -18,6 +18,7 @@ import kotlinx.coroutines.ensureActive
 data class AIResponse(
     val replyText: String,
     val transactionProposal: ParsedTransactionProposal? = null,
+    val pendingProposals: List<ParsedTransactionProposal> = emptyList(),
     val planGoal: String? = null,
     val executedSteps: List<ExecutedStepTrace> = emptyList(),
     val executedTransaction: Transaction? = null,
@@ -148,6 +149,7 @@ class AIProcessor(
                 return AIResponse(
                     replyText = finalReply.ifBlank { execResult.deterministicSummary },
                     transactionProposal = execResult.transactionProposal,
+                    pendingProposals = execResult.pendingProposals,
                     planGoal = execResult.goal.takeIf { it.isNotBlank() },
                     executedSteps = execResult.traces,
                     executedTransaction = execResult.executedTransaction,

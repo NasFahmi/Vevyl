@@ -259,8 +259,8 @@ fun AIAssistantScreen(
                 items(state.messages, key = { it.id }) { msg ->
                     ChatMessageBubble(
                         message = msg,
-                        onConfirmProposal = { proposal ->
-                            viewModel.confirmProposal(msg.id, proposal)
+                        onConfirmProposals = { proposals ->
+                            viewModel.confirmProposals(msg.id, proposals)
                         },
                         onUndoAutoTransactions = { txs ->
                             viewModel.undoAutoExecutedTransactions(msg.id, txs)
@@ -340,7 +340,7 @@ fun AIAssistantScreen(
 @Composable
 fun ChatMessageBubble(
     message: ChatMessage,
-    onConfirmProposal: (ParsedTransactionProposal) -> Unit,
+    onConfirmProposals: (List<ParsedTransactionProposal>) -> Unit,
     onUndoAutoTransactions: (List<Transaction>) -> Unit
 ) {
     val isUser = message.sender == MessageSender.USER
@@ -534,9 +534,20 @@ fun ChatMessageBubble(
                     }
                 }
 
-                // Confirmation Proposal Card with Selectable Alternative Options
-                message.proposal?.let { initialProposal ->
-                    var selectedProposal by remember(message.id) { mutableStateOf(initialProposal) }
+                // Confirmation Proposal(s) Card with Selectable Alternative Options
+                val proposalsList = message.pendingProposals.ifEmpty {
+                    listOfNotNull(message.proposal)
+                }
+                if (proposalsList.isNotEmpty()) {
+                    var selectedWallet by remember(message.id) { mutableStateOf(proposalsList.first().walletName) }
+                    var selectedCategoryOverride by remember(message.id) { mutableStateOf<String?>(null) }
+                    val effectiveProposals = proposalsList.map { item ->
+                        item.copy(
+                            walletName = selectedWallet ?: item.walletName,
+                            categoryName = selectedCategoryOverride ?: item.categoryName
+                        )
+                    }
+                    val totalPending = effectiveProposals.sumOf { it.amount }
 
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
@@ -546,15 +557,35 @@ fun ChatMessageBubble(
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = if (message.isProposalConfirmed) "Transaksi Dikonfirmasi" else "Konfirmasi & Pilihan Sumber Dana",
+                                text = when {
+                                    message.isProposalConfirmed -> "Transaksi Dikonfirmasi"
+                                    effectiveProposals.size > 1 -> "Konfirmasi ${effectiveProposals.size} Transaksi & Sumber Dana"
+                                    else -> "Konfirmasi & Pilihan Sumber Dana"
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = "Nominal: ${CurrencyFormatter.formatRupiah(selectedProposal.amount)}")
-                            Text(text = "Kategori: ${selectedProposal.categoryName ?: "Umum"}")
-                            Text(text = "Dompet: ${selectedProposal.walletName ?: "Cash"}")
-                            Text(text = "Catatan: ${selectedProposal.description ?: "-"}")
+                            if (effectiveProposals.size == 1) {
+                                val single = effectiveProposals.first()
+                                Text(text = "Nominal: ${CurrencyFormatter.formatRupiah(single.amount)}")
+                                Text(text = "Kategori: ${single.categoryName ?: "Umum"}")
+                                Text(text = "Dompet: ${single.walletName ?: "Cash"}")
+                                Text(text = "Catatan: ${single.description ?: "-"}")
+                            } else {
+                                effectiveProposals.forEach { item ->
+                                    Text(
+                                        text = "• ${item.description ?: "Transaksi"}: ${CurrencyFormatter.formatRupiah(item.amount)} (${item.categoryName ?: "Umum"})",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Total: ${CurrencyFormatter.formatRupiah(totalPending)} • Dompet: ${selectedWallet ?: "Cash"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
 
                             if (message.alternativeOptions.isNotEmpty() && !message.isProposalConfirmed) {
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -571,20 +602,18 @@ fun ChatMessageBubble(
                                     message.alternativeOptions.forEach { option ->
                                         val isSelected =
                                             (option.walletName == null || option.walletName.equals(
-                                                selectedProposal.walletName,
+                                                selectedWallet,
                                                 ignoreCase = true
                                             )) &&
-                                                    (option.categoryName == null || option.categoryName.equals(
-                                                        selectedProposal.categoryName,
-                                                        ignoreCase = true
-                                                    ))
+                                                (option.categoryName == null || option.categoryName.equals(
+                                                    selectedCategoryOverride ?: proposalsList.first().categoryName,
+                                                    ignoreCase = true
+                                                ))
                                         FilterChip(
                                             selected = isSelected,
                                             onClick = {
-                                                selectedProposal = selectedProposal.copy(
-                                                    walletName = option.walletName ?: selectedProposal.walletName,
-                                                    categoryName = option.categoryName ?: selectedProposal.categoryName
-                                                )
+                                                if (option.walletName != null) selectedWallet = option.walletName
+                                                if (option.categoryName != null) selectedCategoryOverride = option.categoryName
                                             },
                                             label = { Text(option.label, style = MaterialTheme.typography.labelSmall) }
                                         )
@@ -595,13 +624,19 @@ fun ChatMessageBubble(
                             Spacer(modifier = Modifier.height(10.dp))
 
                             Button(
-                                onClick = { onConfirmProposal(selectedProposal) },
+                                onClick = { onConfirmProposals(effectiveProposals) },
                                 enabled = !message.isProposalConfirmed,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(imageVector = Icons.Default.Check, contentDescription = null)
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (message.isProposalConfirmed) "Sudah Disimpan" else "Konfirmasi Simpan")
+                                Text(
+                                    when {
+                                        message.isProposalConfirmed -> "Sudah Disimpan"
+                                        effectiveProposals.size > 1 -> "Konfirmasi Simpan (${effectiveProposals.size} Item)"
+                                        else -> "Konfirmasi Simpan"
+                                    }
+                                )
                             }
                         }
                     }

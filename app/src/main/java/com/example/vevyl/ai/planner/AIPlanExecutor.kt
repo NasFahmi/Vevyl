@@ -29,17 +29,14 @@ class AIPlanExecutor(
         val checkedNames = mutableSetOf<String>()
 
         val executedTransactions = mutableListOf<Transaction>()
+        val pendingProposals = mutableListOf<ParsedTransactionProposal>()
         var executedInCurrentCheckGroup = false
-        var proposal: ParsedTransactionProposal? = null
+        var proposalInCurrentCheckGroup = false
         var alternatives: List<AlternativeOption> = emptyList()
         var lastRequestedAmount = plan.steps.firstOrNull { it.amount > 0L }?.amount ?: 0L
         var lastRequestedCategory: String? = null
 
         for (step in plan.steps) {
-            if (proposal != null) {
-                break
-            }
-
             if (step.amount > 0L) {
                 lastRequestedAmount = step.amount
             }
@@ -48,8 +45,8 @@ class AIPlanExecutor(
             }
 
             val condition = step.condition.uppercase()
-            // For conditional fallback branches, stop once the current check group already executed
-            if (executedInCurrentCheckGroup && condition != "ALWAYS") {
+            // For conditional fallback branches, stop once the current check group already resolved
+            if ((executedInCurrentCheckGroup || proposalInCurrentCheckGroup) && condition != "ALWAYS") {
                 continue
             }
 
@@ -63,6 +60,11 @@ class AIPlanExecutor(
 
             if (!shouldRun) {
                 continue
+            }
+
+            if (condition == "ALWAYS") {
+                executedInCurrentCheckGroup = false
+                proposalInCurrentCheckGroup = false
             }
 
             val stepNum = traces.size + 1
@@ -190,7 +192,8 @@ class AIPlanExecutor(
                             )
                         }.onFailure { err ->
                             alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
-                            proposal = buildProposal(type, amount, targetCategory, commitWallet, desc)
+                            pendingProposals.add(buildProposal(type, amount, targetCategory, commitWallet, desc))
+                            proposalInCurrentCheckGroup = true
                             traces.add(
                                 ExecutedStepTrace(
                                     stepNumber = stepNum,
@@ -202,7 +205,8 @@ class AIPlanExecutor(
                         }
                     } else {
                         alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
-                        proposal = buildProposal(type, amount, targetCategory, commitWallet, desc)
+                        pendingProposals.add(buildProposal(type, amount, targetCategory, commitWallet, desc))
+                        proposalInCurrentCheckGroup = true
                         traces.add(
                             ExecutedStepTrace(
                                 stepNumber = stepNum,
@@ -225,7 +229,8 @@ class AIPlanExecutor(
                     if (amount > 0L) {
                         val exclude = if (lastCheck?.isSufficient == false) checkedNames else emptySet()
                         alternatives = toolRegistry.findAlternativeOptions(amount, exclude)
-                        proposal = buildProposal(type, amount, targetCategory, targetWallet, desc)
+                        pendingProposals.add(buildProposal(type, amount, targetCategory, targetWallet, desc))
+                        proposalInCurrentCheckGroup = true
 
                         val altHint = if (alternatives.isNotEmpty()) {
                             " Opsi tersedia: ${alternatives.joinToString(", ") { it.label }}."
@@ -449,7 +454,8 @@ class AIPlanExecutor(
                             )
                         } else {
                             alternatives = toolRegistry.findAlternativeOptions(amount, checkedNames)
-                            proposal = buildProposal(type, amount, targets.firstOrNull(), null, desc)
+                            pendingProposals.add(buildProposal(type, amount, targets.firstOrNull(), null, desc))
+                            proposalInCurrentCheckGroup = true
                             traces.add(
                                 ExecutedStepTrace(
                                     stepNumber = traces.size + 1,
@@ -463,13 +469,16 @@ class AIPlanExecutor(
                         // Combined capacity across all specified targets still short -> do NOT partial-write DB
                         val coveredTotal = amount - remainingNeeded
                         alternatives = toolRegistry.findAlternativeOptions(remainingNeeded, checkedNames)
-                        proposal = buildProposal(
-                            type = type,
-                            amount = amount,
-                            categoryName = slices.firstOrNull()?.categoryName ?: targets.firstOrNull(),
-                            walletName = alternatives.firstOrNull()?.walletName,
-                            description = desc
+                        pendingProposals.add(
+                            buildProposal(
+                                type = type,
+                                amount = amount,
+                                categoryName = slices.firstOrNull()?.categoryName ?: targets.firstOrNull(),
+                                walletName = alternatives.firstOrNull()?.walletName,
+                                description = desc
+                            )
                         )
+                        proposalInCurrentCheckGroup = true
                         val altHint = if (alternatives.isNotEmpty()) {
                             " Opsi sumber dana lain yang cukup menutup kekurangan: ${alternatives.joinToString(", ") { it.label }}."
                         } else {
@@ -491,18 +500,20 @@ class AIPlanExecutor(
         // Safety net: if all checks failed in a transaction/check plan and no confirmation step fired, generate one
         if ((plan.intent == "EXECUTE_WITH_CHECKS" || plan.intent == "RECORD_TRANSACTION") &&
             executedTransactions.isEmpty() &&
-            proposal == null &&
+            pendingProposals.isEmpty() &&
             checksPerformed > 0 &&
             !anyCheckSucceeded &&
             lastRequestedAmount > 0L
         ) {
             alternatives = toolRegistry.findAlternativeOptions(lastRequestedAmount, checkedNames)
-            proposal = buildProposal(
-                type = CategoryType.EXPENSE,
-                amount = lastRequestedAmount,
-                categoryName = lastRequestedCategory,
-                walletName = alternatives.firstOrNull()?.walletName,
-                description = originalUserInput
+            pendingProposals.add(
+                buildProposal(
+                    type = CategoryType.EXPENSE,
+                    amount = lastRequestedAmount,
+                    categoryName = lastRequestedCategory,
+                    walletName = alternatives.firstOrNull()?.walletName,
+                    description = originalUserInput
+                )
             )
             traces.add(
                 ExecutedStepTrace(
@@ -519,11 +530,17 @@ class AIPlanExecutor(
             )
         }
 
+        // Refresh alternatives against total pending amount if multiple items need confirmation
+        if (pendingProposals.size > 1) {
+            val pendingTotal = pendingProposals.sumOf { it.amount }
+            alternatives = toolRegistry.findAlternativeOptions(pendingTotal, checkedNames)
+        }
+
         val deterministicSummary = buildDeterministicSummary(
             goal = plan.goal,
             traces = traces,
             executedTransactions = executedTransactions,
-            proposal = proposal,
+            pendingProposals = pendingProposals,
             alternatives = alternatives
         )
 
@@ -533,7 +550,8 @@ class AIPlanExecutor(
             traces = traces,
             executedTransaction = executedTransactions.firstOrNull(),
             executedTransactions = executedTransactions,
-            transactionProposal = proposal,
+            transactionProposal = pendingProposals.firstOrNull(),
+            pendingProposals = pendingProposals,
             alternativeOptions = alternatives,
             deterministicSummary = deterministicSummary
         )
@@ -576,36 +594,47 @@ class AIPlanExecutor(
         goal: String,
         traces: List<ExecutedStepTrace>,
         executedTransactions: List<Transaction>,
-        proposal: ParsedTransactionProposal?,
+        pendingProposals: List<ParsedTransactionProposal>,
         alternatives: List<AlternativeOption>
     ): String = buildString {
         if (executedTransactions.size > 1) {
             val total = executedTransactions.sumOf { it.amount }
             append("Beres banget! ${executedTransactions.size} transaksi dengan total ${CurrencyFormatter.formatRupiah(total)} udah langsung aku catat ke database ya.")
-            if (proposal != null) {
-                append(" Ada 1 item lagi (${proposal.description ?: "transaksi"} ${CurrencyFormatter.formatRupiah(proposal.amount)}) yang butuh konfirmasi di bawah.")
-            }
         } else if (executedTransactions.size == 1) {
             val tx = executedTransactions.first()
             append("Aman banget! ")
             append(if (tx.type == CategoryType.INCOME) "Pemasukan" else "Pengeluaran")
-            append(" ${CurrencyFormatter.formatRupiah(tx.amount)} ")
+            append(" ${tx.description ?: ""} ${CurrencyFormatter.formatRupiah(tx.amount)} ")
             append("(${tx.categoryName ?: "Umum"} • ${tx.walletName ?: "Cash"}) ")
-            append("udah langsung aku catat ke database ya. Kalau mau batalin, tinggal klik Urungkan aja.")
-        } else if (proposal != null) {
-            val failedDetails = traces
-                .filter { it.status == StepStatus.INSUFFICIENT }
-                .joinToString(" ") { it.detail }
-            if (failedDetails.isNotBlank()) {
-                append(failedDetails)
-                append("\n\n")
-            }
-            if (alternatives.isNotEmpty()) {
-                append("Gimana nih, mau tetap lanjut pakai ${proposal.walletName ?: "opsi ini"} atau pindah ke sumber dana lain yang masih aman di bawah?")
+            append("udah langsung aku catat ke database ya.")
+        }
+
+        if (pendingProposals.isNotEmpty()) {
+            if (isNotEmpty()) append("\n\n")
+            if (pendingProposals.size == 1) {
+                val p = pendingProposals.first()
+                if (executedTransactions.isEmpty()) {
+                    val failedDetails = traces
+                        .filter { it.status == StepStatus.INSUFFICIENT }
+                        .joinToString(" ") { it.detail }
+                    if (failedDetails.isNotBlank()) {
+                        append(failedDetails)
+                        append("\n\n")
+                    }
+                }
+                if (alternatives.isNotEmpty()) {
+                    append("Untuk ${p.description ?: "transaksi"} (${CurrencyFormatter.formatRupiah(p.amount)}), pos anggarannya lagi habis/mepet nih. Mau tetap lanjut atau pindah ke opsi sumber dana lain di bawah?")
+                } else {
+                    append("Untuk ${p.description ?: "transaksi"} (${CurrencyFormatter.formatRupiah(p.amount)}), pos dananya lagi mepet. Konfirmasi di bawah ya kalau tetap mau dicatat.")
+                }
             } else {
-                append("Pos dananya lagi mepet nih. Tetap mau aku catat ${CurrencyFormatter.formatRupiah(proposal.amount)} atau skip dulu? Konfirmasi di bawah ya.")
+                val pendingTotal = pendingProposals.sumOf { it.amount }
+                val names = pendingProposals.joinToString(", ") {
+                    "${it.description ?: "Item"} (${CurrencyFormatter.formatRupiah(it.amount)})"
+                }
+                append("Sementara ${pendingProposals.size} item lainnya — $names (total ${CurrencyFormatter.formatRupiah(pendingTotal)}) — pos anggarannya sudah penuh/habis. Mau tetap disimpan atau dialihkan ke opsi lain di bawah?")
             }
-        } else if (goal.isNotBlank()) {
+        } else if (isEmpty() && goal.isNotBlank()) {
             append(goal)
         }
     }.trim()
